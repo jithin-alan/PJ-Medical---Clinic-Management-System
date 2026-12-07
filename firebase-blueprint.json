@@ -1,0 +1,698 @@
+{
+  "entities": {
+    "ClinicAdmin": {
+      "title": "ClinicAdmin",
+      "description": "Verified clinic administrator record granting admin access to PJ Medical Center.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the clinic administrator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified administrator email address (e.g. pjcarehealth@gmail.com).",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Administrator display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the admin record was created."
+        }
+      },
+      "required": ["uid", "email", "displayName", "createdAt"]
+    },
+    "StaffProfile": {
+      "title": "StaffProfile",
+      "description": "Authenticated clinic staff user profile and RBAC role assignment.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "description": "Firebase Auth UID of the staff member.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Verified Google account email.",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Display name shown in clinic audit trails.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "description": "Primary clinic role.",
+          "enum": ["receptionist", "doctor", "nurse", "pharmacist", "laboratory", "accounts", "tv", "admin", "audit"],
+          "maxLength": 32
+        },
+        "modules": {
+          "type": "array",
+          "description": "Permitted clinic modules (bounded to max 10 items)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the staff profile is approved and active."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when the profile was last updated."
+        }
+      },
+      "required": ["uid", "email", "displayName", "role", "modules", "active", "createdAt", "updatedAt"]
+    },
+    "StaffInvite": {
+      "title": "StaffInvite",
+      "description": "Admin-managed pre-authorization record for clinic staff Google emails.",
+      "type": "object",
+      "properties": {
+        "inviteId": {
+          "type": "string",
+          "description": "Normalized invite identifier.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "email": {
+          "type": "string",
+          "format": "email",
+          "description": "Invited clinic staff email address.",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "displayName": {
+          "type": "string",
+          "description": "Staff member name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "role": {
+          "type": "string",
+          "description": "Assigned clinic role.",
+          "enum": ["receptionist", "doctor", "nurse", "pharmacist", "laboratory", "accounts", "tv", "admin", "audit"],
+          "maxLength": 32
+        },
+        "modules": {
+          "type": "array",
+          "description": "Assigned clinic modules (bounded to max 10 items)."
+        },
+        "active": {
+          "type": "boolean",
+          "description": "Whether the invite is active."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of the admin who created the invite.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["inviteId", "email", "displayName", "role", "modules", "active", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "ClinicSettings": {
+      "title": "ClinicSettings",
+      "description": "Clinic registration, tax, and primary admin metadata.",
+      "type": "object",
+      "properties": {
+        "settingId": {
+          "type": "string",
+          "description": "Settings document ID.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clinicName": {
+          "type": "string",
+          "description": "Official clinic name.",
+          "minLength": 1,
+          "maxLength": 160
+        },
+        "address": {
+          "type": "string",
+          "description": "Clinic street address.",
+          "minLength": 1,
+          "maxLength": 300
+        },
+        "phone": {
+          "type": "string",
+          "description": "Clinic reception phone number.",
+          "minLength": 3,
+          "maxLength": 40
+        },
+        "regNumber": {
+          "type": "string",
+          "description": "Clinic registration number.",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "pharmacyGstin": {
+          "type": "string",
+          "description": "Pharmacy GSTIN.",
+          "maxLength": 100
+        },
+        "drugLicenseNo": {
+          "type": "string",
+          "description": "Pharmacy drug license number.",
+          "maxLength": 100
+        },
+        "gstNote": {
+          "type": "string",
+          "description": "Tax exemption and GST footer note.",
+          "maxLength": 500
+        },
+        "primaryAdminEmail": {
+          "type": "string",
+          "format": "email",
+          "description": "Primary clinic admin email (pjcarehealth@gmail.com).",
+          "minLength": 3,
+          "maxLength": 200
+        },
+        "updatedByUid": {
+          "type": "string",
+          "description": "UID of admin who updated settings.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["settingId", "clinicName", "address", "phone", "regNumber", "gstNote", "primaryAdminEmail", "updatedByUid", "createdAt", "updatedAt"]
+    },
+    "Patient": {
+      "title": "Patient",
+      "description": "Core patient clinical profile (PII phone isolated in private subcollection).",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Patient document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clinicId": {
+          "type": "string",
+          "description": "Clinic scope identifier.",
+          "enum": ["pj-medical-center"],
+          "maxLength": 64
+        },
+        "mrn": {
+          "type": "string",
+          "description": "Medical Record Number.",
+          "minLength": 3,
+          "maxLength": 32,
+          "pattern": "^[A-Z0-9\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "description": "Patient full name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "age": {
+          "type": "number",
+          "description": "Patient age in years."
+        },
+        "sex": {
+          "type": "string",
+          "description": "Patient biological sex.",
+          "enum": ["Male", "Female", "Other"],
+          "maxLength": 16
+        },
+        "allergies": {
+          "type": "array",
+          "description": "Known allergies (bounded to max 20 entries)."
+        },
+        "pastHistory": {
+          "type": "string",
+          "description": "Chronic medical history summary.",
+          "maxLength": 1000
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of staff user who synced or created the record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["id", "clinicId", "mrn", "name", "age", "sex", "allergies", "pastHistory", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "PatientContact": {
+      "title": "PatientContact",
+      "description": "Isolated patient PII contact record stored under /patients/{patientId}/private/{contactId}.",
+      "type": "object",
+      "properties": {
+        "patientId": {
+          "type": "string",
+          "description": "Parent patient document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "phone": {
+          "type": "string",
+          "description": "Patient phone number.",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of the staff creator.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["patientId", "phone", "createdByUid", "createdAt", "updatedAt"]
+    },
+    "Visit": {
+      "title": "Visit",
+      "description": "Outpatient consultation or walk-in lab visit summary.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Visit document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clinicId": {
+          "type": "string",
+          "description": "Clinic scope identifier.",
+          "enum": ["pj-medical-center"],
+          "maxLength": 64
+        },
+        "tokenNumber": {
+          "type": "string",
+          "description": "Assigned token number (e.g. D1-001).",
+          "minLength": 1,
+          "maxLength": 32,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientId": {
+          "type": "string",
+          "description": "Parent patient document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "doctorId": {
+          "type": "string",
+          "description": "Doctor ID or walk-in.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "reason": {
+          "type": "string",
+          "description": "Visit reason or chief complaint summary.",
+          "maxLength": 500
+        },
+        "fee": {
+          "type": "number",
+          "description": "Consultation fee in INR."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment mode.",
+          "enum": ["cash", "upi", "card"],
+          "maxLength": 16
+        },
+        "shift": {
+          "type": "string",
+          "description": "Clinic shift name.",
+          "enum": ["Shift A", "Shift B", "Shift C"],
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "description": "Current workflow stage.",
+          "enum": [
+            "registered_token_paid",
+            "waiting_doctor",
+            "with_doctor",
+            "procedure_billing_pending",
+            "nurse_check_pending",
+            "procedures_done",
+            "waiting_pharmacy",
+            "completed"
+          ],
+          "maxLength": 40
+        },
+        "diagnosis": {
+          "type": "string",
+          "description": "Recorded clinical diagnosis summary.",
+          "maxLength": 500
+        },
+        "labOrdersCount": {
+          "type": "number",
+          "description": "Number of ordered laboratory tests."
+        },
+        "prescriptionsCount": {
+          "type": "number",
+          "description": "Number of prescribed medications."
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of staff user who created the record.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "clinicId",
+        "tokenNumber",
+        "patientId",
+        "doctorId",
+        "reason",
+        "fee",
+        "paymentMethod",
+        "shift",
+        "status",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "Bill": {
+      "title": "Bill",
+      "description": "Financial invoice record for consultation, procedure, pharmacy, or lab.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Bill document ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clinicId": {
+          "type": "string",
+          "description": "Clinic scope identifier.",
+          "enum": ["pj-medical-center"],
+          "maxLength": 64
+        },
+        "invoiceNo": {
+          "type": "string",
+          "description": "Invoice number.",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "type": {
+          "type": "string",
+          "description": "Bill department type.",
+          "enum": ["consultation", "procedure", "pharmacy", "lab"],
+          "maxLength": 32
+        },
+        "visitId": {
+          "type": "string",
+          "description": "Associated visit ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientId": {
+          "type": "string",
+          "description": "Associated patient ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "patientName": {
+          "type": "string",
+          "description": "Patient name snapshot.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "patientMrn": {
+          "type": "string",
+          "description": "Patient MRN snapshot.",
+          "minLength": 3,
+          "maxLength": 32
+        },
+        "subtotal": {
+          "type": "number",
+          "description": "Gross subtotal."
+        },
+        "discountAmount": {
+          "type": "number",
+          "description": "Applied discount amount."
+        },
+        "tax": {
+          "type": "number",
+          "description": "Total tax amount."
+        },
+        "total": {
+          "type": "number",
+          "description": "Net payable total."
+        },
+        "paymentMethod": {
+          "type": "string",
+          "description": "Payment method.",
+          "enum": ["cash", "upi", "card"],
+          "maxLength": 16
+        },
+        "cashierName": {
+          "type": "string",
+          "description": "Cashier display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "shift": {
+          "type": "string",
+          "description": "Shift identifier.",
+          "enum": ["Shift A", "Shift B", "Shift C"],
+          "maxLength": 16
+        },
+        "status": {
+          "type": "string",
+          "description": "Invoice lifecycle status.",
+          "enum": ["draft", "finalized", "paid", "partially_paid", "refunded", "partially_refunded", "voided", "cancelled"],
+          "maxLength": 32
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of staff user who created the invoice.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "id",
+        "clinicId",
+        "invoiceNo",
+        "type",
+        "visitId",
+        "patientId",
+        "patientName",
+        "patientMrn",
+        "subtotal",
+        "tax",
+        "total",
+        "paymentMethod",
+        "cashierName",
+        "shift",
+        "status",
+        "createdByUid",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable clinical and billing audit event.",
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string",
+          "description": "Audit log ID.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "clinicId": {
+          "type": "string",
+          "description": "Clinic scope identifier.",
+          "enum": ["pj-medical-center"],
+          "maxLength": 64
+        },
+        "role": {
+          "type": "string",
+          "description": "Actor role.",
+          "minLength": 1,
+          "maxLength": 32
+        },
+        "userName": {
+          "type": "string",
+          "description": "Actor display name.",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "action": {
+          "type": "string",
+          "description": "Action code.",
+          "minLength": 1,
+          "maxLength": 80
+        },
+        "targetEntity": {
+          "type": "string",
+          "description": "Target entity label.",
+          "minLength": 1,
+          "maxLength": 200
+        },
+        "patientMrn": {
+          "type": "string",
+          "description": "Optional patient MRN.",
+          "maxLength": 32
+        },
+        "details": {
+          "type": "string",
+          "description": "Audit description.",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdByUid": {
+          "type": "string",
+          "description": "UID of staff user recording the audit event.",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        }
+      },
+      "required": ["id", "clinicId", "role", "userName", "action", "targetEntity", "details", "createdByUid", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/ClinicAdmin" },
+      "description": "Bootstrapped and promoted clinic administrators."
+    },
+    "/staffProfiles/{userId}": {
+      "schema": { "$ref": "#/entities/StaffProfile" },
+      "description": "Authenticated staff accounts and active module permissions."
+    },
+    "/staffInvites/{inviteId}": {
+      "schema": { "$ref": "#/entities/StaffInvite" },
+      "description": "Admin pre-authorized staff Gmail invites."
+    },
+    "/clinicSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/ClinicSettings" },
+      "description": "Clinic header, GSTIN, and primary admin metadata."
+    },
+    "/patients/{patientId}": {
+      "schema": { "$ref": "#/entities/Patient" },
+      "description": "Patient clinical records (PII phone isolated in subcollection)."
+    },
+    "/patients/{patientId}/private/{contactId}": {
+      "schema": { "$ref": "#/entities/PatientContact" },
+      "description": "Isolated patient PII contact record."
+    },
+    "/visits/{visitId}": {
+      "schema": { "$ref": "#/entities/Visit" },
+      "description": "Clinic token visit workflow and clinical summary."
+    },
+    "/bills/{billId}": {
+      "schema": { "$ref": "#/entities/Bill" },
+      "description": "Clinic invoices and billing statuses."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable clinic audit trail."
+    }
+  }
+}

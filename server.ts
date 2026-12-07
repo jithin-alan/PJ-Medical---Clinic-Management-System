@@ -1,0 +1,3012 @@
+import express, { Request, Response } from 'express';
+import http from 'http';
+import path from 'path';
+import { fileURLToPath } from 'url';
+import { createServer as createViteServer } from 'vite';
+import { clinicStore, CURRENT_DATE } from './server/dataStore';
+import {
+  Patient,
+  TokenVisit,
+  Bill,
+  BillItem,
+  PaymentMethod,
+  PrescribedMedicine,
+  PrescribedProcedure,
+  PrescribedLabTest,
+  LabTestCatalogueItem,
+  LabParameterDefinition,
+  LabParameterResult,
+  ClinicalTemplate,
+  DrugBatch,
+  PatientStage,
+  ShiftRecord,
+  ShiftType
+} from './server/types';
+import { evaluateParameterResult, formatStructuredSummary } from './src/utils/labEvaluation';
+import { requireAuth, AuthRequest } from './src/middleware/auth.ts';
+import { getUsers } from './src/db/users.ts';
+import {
+  listPatientsFromDb,
+  listVisitsFromDb,
+  listBillsFromDb,
+} from './src/db/clinicRepository.ts';
+
+const getBilledItem = (items: Bill['items'], itemName: string) =>
+  items.find((item) => item.name.replace(/^\[(Procedure|Lab)\]\s*/, '').trim() === itemName.trim());
+
+const roundCurrency = (value: number): number => Math.round((value + Number.EPSILON) * 100) / 100;
+
+const computeInclusiveGstBreakdown = (grossAmount: number, gstRate: number) => {
+  const rate = Number.isFinite(gstRate) && gstRate >= 0 ? gstRate : 5;
+  const gross = roundCurrency(grossAmount);
+  if (rate === 0 || gross <= 0) {
+    return { taxableAmount: gross, gstAmount: 0, cgstAmount: 0, sgstAmount: 0, gstRate: rate };
+  }
+  const taxableAmount = roundCurrency(gross / (1 + rate / 100));
+  const gstAmount = roundCurrency(gross - taxableAmount);
+  const cgstAmount = roundCurrency(gstAmount / 2);
+  const sgstAmount = roundCurrency(gstAmount - cgstAmount);
+  return { taxableAmount, gstAmount, cgstAmount, sgstAmount, gstRate: rate };
+};
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const PORT = Number(process.env.PORT || 3000);
+
+app.use(express.json({ limit: '8mb' }));
+
+// Hydrate clinic store lazily from PostgreSQL on incoming API traffic (no startup probe)
+app.use('/api', async (_req: Request, _res: Response, next) => {
+  await clinicStore.ensureHydratedFromDb();
+  next();
+});
+
+// Authenticated Cloud SQL REST API routes
+app.get('/api/db/users', requireAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await getUsers();
+    res.json(rows);
+  } catch (error) {
+    console.error('Failed to load users:', error);
+    res.status(500).json({ error: 'Database query failed. Please try again later.' });
+  }
+});
+
+app.get('/api/db/patients', requireAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await listPatientsFromDb();
+    res.json(rows);
+  } catch (error) {
+    console.error('Failed to load patients:', error);
+    res.status(500).json({ error: 'Database query failed. Please try again later.' });
+  }
+});
+
+app.get('/api/db/visits', requireAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await listVisitsFromDb();
+    res.json(rows);
+  } catch (error) {
+    console.error('Failed to load visits:', error);
+    res.status(500).json({ error: 'Database query failed. Please try again later.' });
+  }
+});
+
+app.get('/api/db/bills', requireAuth, async (_req: AuthRequest, res: Response) => {
+  try {
+    const rows = await listBillsFromDb();
+    res.json(rows);
+  } catch (error) {
+    console.error('Failed to load bills:', error);
+    res.status(500).json({ error: 'Database query failed. Please try again later.' });
+  }
+});
+
+// Helper to extract role and user from request headers
+function getUserContext(req: Request) {
+  const role = String(req.headers['x-clinic-role'] || 'receptionist').trim().toLowerCase();
+  const userName = String(req.headers['x-clinic-user'] || 'Staff User').trim();
+  const userId = String(req.headers['x-clinic-user-id'] || userName.toLowerCase().replace(/[^a-z0-9]+/g, '-')).trim();
+  return { role, userName, userId };
+}
+
+// ----------------------------------------------------
+// 1. LIVE DATA SSE STREAM
+// ----------------------------------------------------
+app.get('/api/events', (req: Request, res: Response) => {
+  res.setHeader('Content-Type', 'text/event-stream');
+  res.setHeader('Cache-Control', 'no-cache');
+  res.setHeader('Connection', 'keep-alive');
+  res.flushHeaders();
+
+  // Send current state on connection
+  const initialPayload = JSON.stringify({
+    type: 'CONNECTED',
+    timestamp: new Date().toISOString(),
+    payload: clinicStore.getFullState(),
+  });
+  res.write(`data: ${initialPayload}\n\n`);
+
+  clinicStore.addSseClient(res);
+
+  req.on('close', () => {
+    clinicStore.removeSseClient(res);
+  });
+});
+
+// GET full state snapshot
+app.get('/api/state', (req: Request, res: Response) => {
+  res.json(clinicStore.getFullState());
+});
+
+// Record safety override and other audit events via API
+app.post('/api/audit-logs', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { action, targetEntity, details, patientMrn, beforeValue, afterValue } = req.body;
+  if (!action || !targetEntity) {
+    return res.status(400).json({ error: 'action and targetEntity are required' });
+  }
+  const entry = clinicStore.addAuditLog(role, userName, action, targetEntity, details || '', patientMrn, beforeValue, afterValue);
+  res.json({ success: true, auditLogId: entry.id });
+});
+
+// Test pediatric & adult safety evaluation
+app.post('/api/test/safety', (req: Request, res: Response) => {
+  const { medicines, patientContext } = req.body;
+  if (!medicines || !Array.isArray(medicines)) {
+    return res.status(400).json({ error: 'medicines array required' });
+  }
+  const result = clinicStore.evaluatePediatricSafety(medicines, patientContext);
+  res.json(result);
+});
+
+// Test brand sync
+app.post('/api/test/sync-brand', (req: Request, res: Response) => {
+  const { brandName, genericName } = req.body;
+  if (!brandName || !genericName) {
+    return res.status(400).json({ error: 'brandName and genericName required' });
+  }
+  const result = clinicStore.syncBrandToMaster(brandName, genericName);
+  res.json({ success: true, entry: result });
+});
+
+// Test nightly sync
+app.post('/api/test/nightly-sync', async (req: Request, res: Response) => {
+  const count = await clinicStore.nightlySync();
+  res.json({ success: true, syncedCount: count });
+});
+
+// Test startup catch-up
+app.post('/api/test/startup-catchup', (req: Request, res: Response) => {
+  const count = clinicStore.startupCatchUp();
+  res.json({ success: true, syncedCount: count });
+});
+
+// Record print and reprint events against the immutable audit trail.
+app.post('/api/documents/print', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { documentType, documentId } = req.body;
+
+  if (documentType === 'receipt') {
+    const bill = clinicStore.bills.find((item) => item.id === documentId || item.invoiceNo === documentId);
+    if (!bill) return res.status(404).json({ error: 'Receipt not found.' });
+    const previousCount = bill.printCount || 0;
+    bill.printCount = previousCount + 1;
+    bill.lastPrintedAt = new Date().toISOString();
+    const action = previousCount === 0 ? 'PRINT_RECEIPT' : 'REPRINT_RECEIPT';
+    clinicStore.addAuditLog(role, userName, action, `Invoice: ${bill.invoiceNo}`, `${action === 'REPRINT_RECEIPT' ? 'Reprinted' : 'Printed'} receipt for ${bill.patientName} (${bill.patientMrn}); print count: ${bill.printCount}.`, bill.patientMrn, { printCount: previousCount }, { printCount: bill.printCount });
+    clinicStore.broadcastUpdate('DOCUMENT_PRINTED', { documentType, documentId: bill.id });
+    return res.json({ success: true, printCount: bill.printCount, action });
+  }
+
+  if (documentType === 'prescription') {
+    const visit = clinicStore.visits.find((item) => item.id === documentId);
+    if (!visit) return res.status(404).json({ error: 'Prescription visit not found.' });
+    const patient = clinicStore.patients.find((item) => item.id === visit.patientId);
+    const previousCount = visit.printCount || 0;
+    visit.printCount = previousCount + 1;
+    visit.lastPrintedAt = new Date().toISOString();
+    const action = previousCount === 0 ? 'PRINT_PRESCRIPTION' : 'REPRINT_PRESCRIPTION';
+    clinicStore.addAuditLog(role, userName, action, `Prescription: ${visit.tokenNumber}`, `${action === 'REPRINT_PRESCRIPTION' ? 'Reprinted' : 'Printed'} prescription for ${patient?.name || 'patient'} (${patient?.mrn || visit.patientId}); print count: ${visit.printCount}.`, patient?.mrn, { printCount: previousCount }, { printCount: visit.printCount });
+    clinicStore.broadcastUpdate('DOCUMENT_PRINTED', { documentType, documentId: visit.id });
+    return res.json({ success: true, printCount: visit.printCount, action });
+  }
+
+  if (documentType === 'lab_report') {
+    const visit = clinicStore.visits.find((item) => item.id === documentId);
+    if (!visit) return res.status(404).json({ error: 'Laboratory visit not found.' });
+    const patient = clinicStore.patients.find((item) => item.id === visit.patientId);
+    const previousCount = visit.labPrintCount || 0;
+    visit.labPrintCount = previousCount + 1;
+    visit.lastLabPrintedAt = new Date().toISOString();
+    const action = previousCount === 0 ? 'PRINT_LAB_REPORT' : 'REPRINT_LAB_REPORT';
+    clinicStore.addAuditLog(role, userName, action, `Lab Report: ${visit.tokenNumber}`, `${action === 'REPRINT_LAB_REPORT' ? 'Reprinted' : 'Printed'} laboratory report for ${patient?.name || 'patient'} (${patient?.mrn || visit.patientId}); print count: ${visit.labPrintCount}.`, patient?.mrn, { labPrintCount: previousCount }, { labPrintCount: visit.labPrintCount });
+    clinicStore.broadcastUpdate('DOCUMENT_PRINTED', { documentType, documentId: visit.id });
+    return res.json({ success: true, printCount: visit.labPrintCount, action });
+  }
+
+  return res.status(400).json({ error: 'Unsupported document type.' });
+});
+
+// ----------------------------------------------------
+// 2. PATIENT REGISTRATION & ALLERGIES
+// ----------------------------------------------------
+app.post('/api/patients', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { name, age, sex, phone, allergies } = req.body;
+
+  if (!name || !age || !phone) {
+    return res.status(400).json({ error: 'Name, age, and phone are required.' });
+  }
+
+  const nextSeq = clinicStore.patients.length + 1;
+  const mrn = `PJ-${String(nextSeq).padStart(6, '0')}`;
+
+  const newPatient: Patient = {
+    id: `pat-${Date.now()}`,
+    mrn,
+    name: name.trim(),
+    age: Number(age),
+    sex: sex || 'Male',
+    phone: phone.trim().startsWith('+91') ? phone.trim() : `+91 ${phone.trim()}`,
+    allergies: allergies || [],
+    pastHistory: '',
+    registeredAt: new Date().toISOString(),
+  };
+
+  clinicStore.patients.unshift(newPatient);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'REGISTER_PATIENT',
+    `Patient: ${newPatient.name} (${newPatient.mrn})`,
+    `Registered patient with MRN ${newPatient.mrn}, Phone: ${newPatient.phone}, Allergies: ${newPatient.allergies.join(', ') || 'None'}.`,
+    newPatient.mrn,
+    null,
+    newPatient
+  );
+
+  clinicStore.broadcastUpdate('PATIENT_REGISTERED', { patient: newPatient });
+  res.status(201).json(newPatient);
+});
+
+app.put('/api/patients/:id/discount', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (role !== 'admin') return res.status(403).json({ error: 'Only an administrator can grant patient discounts.' });
+  const patient = clinicStore.patients.find((item) => item.id === req.params.id || item.mrn === req.params.id);
+  if (!patient) return res.status(404).json({ error: 'Patient not found.' });
+
+  const { type, value, reason } = req.body;
+  const amount = Number(value);
+  const cleanReason = String(reason || '').trim();
+  if (!['percentage', 'fixed'].includes(type) || !Number.isFinite(amount) || amount <= 0 || (type === 'percentage' && amount > 100)) {
+    return res.status(400).json({ error: 'Enter a valid discount: fixed amount greater than ₹0 or percentage from 1 to 100.' });
+  }
+  if (!cleanReason) return res.status(400).json({ error: 'A discount reason is required.' });
+
+  const before = patient.discount || null;
+  patient.discount = { type, value: amount, reason: cleanReason, grantedBy: userName, grantedAt: new Date().toISOString(), remainingUses: 1 };
+  clinicStore.addAuditLog(role, userName, 'GRANT_PATIENT_DISCOUNT', `Patient: ${patient.name} (${patient.mrn})`, `Granted one-time ${type === 'percentage' ? `${amount}%` : `₹${amount}`} discount for consultation, procedure, or lab billing only. Reason: ${cleanReason}.`, patient.mrn, before, patient.discount);
+  clinicStore.broadcastUpdate('PATIENT_DISCOUNT_GRANTED', { patientId: patient.id });
+  res.json({ success: true, patient });
+});
+
+app.patch('/api/patients/:id/allergies', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { id } = req.params;
+  const { allergies } = req.body;
+
+  const patient = clinicStore.patients.find((p) => p.id === id || p.mrn === id);
+  if (!patient) return res.status(404).json({ error: `Patient not found with identifier "${id}".` });
+
+  const oldAllergies = [...patient.allergies];
+  const cleanedAllergies: string[] = Array.isArray(allergies)
+    ? allergies.map((a: any) => String(a).trim()).filter(Boolean)
+    : [];
+
+  patient.allergies = cleanedAllergies;
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'UPDATE_ALLERGIES',
+    `Patient: ${patient.name} (${patient.mrn})`,
+    `Updated allergies from [${oldAllergies.join(', ') || 'None'}] to [${patient.allergies.join(', ') || 'None'}].`,
+    patient.mrn,
+    { allergies: oldAllergies },
+    { allergies: patient.allergies }
+  );
+
+  clinicStore.broadcastUpdate('ALLERGIES_UPDATED', { patientId: patient.id, patientMrn: patient.mrn, allergies: patient.allergies });
+  res.json({ success: true, patient, allergies: patient.allergies });
+});
+
+app.patch('/api/patients/:id/past-history', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { id } = req.params;
+  const { pastHistory } = req.body;
+
+  const patient = clinicStore.patients.find((p) => p.id === id || p.mrn === id);
+  if (!patient) return res.status(404).json({ error: `Patient not found with identifier "${id}".` });
+
+  const oldPastHistory = patient.pastHistory || '';
+  const cleanedPastHistory = typeof pastHistory === 'string' ? pastHistory.trim() : '';
+
+  patient.pastHistory = cleanedPastHistory;
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'UPDATE_PAST_HISTORY',
+    `Patient: ${patient.name} (${patient.mrn})`,
+    `Updated patient-level past medical history from [${oldPastHistory || 'None'}] to [${patient.pastHistory || 'None'}].`,
+    patient.mrn,
+    { pastHistory: oldPastHistory },
+    { pastHistory: patient.pastHistory }
+  );
+
+  clinicStore.broadcastUpdate('PAST_HISTORY_UPDATED', { patientId: patient.id, patientMrn: patient.mrn, pastHistory: patient.pastHistory });
+  res.json({ success: true, patient, pastHistory: patient.pastHistory });
+});
+
+// ----------------------------------------------------
+// 3. TOKENS & CONSULTATION FEE (RECEPTION)
+// ----------------------------------------------------
+// Follow-up protocol: a patient who pays a consultation fee gets 14 days of
+// free follow-up visits. Any visit within that window is billed ₹0. After the
+// window expires, the next visit is a paid consultation which restarts the clock.
+const FOLLOW_UP_DAYS = 14;
+
+const parseClinicDate = (value: string): Date => new Date(`${value}T00:00:00Z`);
+
+const isWithinFollowUpWindow = (patient: Patient, today: string): boolean => {
+  if (!patient.followUpUntil) return false;
+  return parseClinicDate(patient.followUpUntil).getTime() >= parseClinicDate(today).getTime();
+};
+
+const computeFollowUpUntil = (today: string): string => {
+  const date = parseClinicDate(today);
+  date.setUTCDate(date.getUTCDate() + FOLLOW_UP_DAYS);
+  return date.toISOString().slice(0, 10);
+};
+
+app.post('/api/tokens', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { patientId, doctorId, reason, paymentMethod, upiRef } = req.body;
+
+  const patient = clinicStore.patients.find((p) => p.id === patientId);
+  const doctor = clinicStore.doctors.find((d) => d.id === doctorId);
+
+  if (!patient || !doctor) {
+    return res.status(400).json({ error: 'Valid patient and doctor are required.' });
+  }
+
+  // Calculate doctor's daily token sequence
+  const docVisits = clinicStore.visits.filter((v) => v.doctorId === doctorId);
+  const tokenSeq = docVisits.length + 1;
+  const tokenNumber = `${doctor.tokenPrefix}-${String(tokenSeq).padStart(3, '0')}`;
+
+  const timestamp = new Date().toISOString();
+  const today = timestamp.slice(0, 10);
+  const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('REC', timestamp);
+
+  // Find active reception shift
+  const activeShift = clinicStore.shifts.find(
+    (s) => s.department === 'reception' && s.status === 'open'
+  ) || clinicStore.shifts.find((s) => s.department === 'reception') || clinicStore.shifts[0] || { shiftType: 'Shift A' as ShiftType };
+
+  const isFollowUp = isWithinFollowUpWindow(patient, today);
+  const consultationFee = isFollowUp ? 0 : doctor.consultationFee;
+
+  const consultationBill: Bill = {
+    id: `bill-${Date.now()}`,
+    invoiceNo,
+    ...documentAllocation,
+    type: 'consultation',
+    visitId: `vis-${Date.now()}`,
+    patientId: patient.id,
+    patientName: patient.name,
+    patientMrn: patient.mrn,
+    patientAge: patient.age,
+    patientSex: patient.sex,
+    items: [
+      {
+        name: isFollowUp
+          ? `${doctor.name} - Follow-up Consultation (Token ${tokenNumber}) [FREE - within 14-day window]`
+          : `${doctor.name} - Consultation Fee (Token ${tokenNumber})`,
+        qty: 1,
+        unitPrice: consultationFee,
+        total: consultationFee,
+      },
+    ],
+    subtotal: consultationFee,
+    taxableAmount: consultationFee,
+    cgstAmount: 0,
+    sgstAmount: 0,
+    isGstExempt: true,
+    tax: 0,
+    total: consultationFee,
+    paymentMethod: paymentMethod || 'cash',
+    upiRef: upiRef || undefined,
+    cashierName: userName,
+    shift: activeShift.shiftType,
+    timestamp,
+    status: 'paid',
+  };
+
+  const newVisit: TokenVisit = {
+    id: consultationBill.visitId,
+    tokenNumber,
+    patientId: patient.id,
+    doctorId,
+    reason: reason || 'Outpatient Consultation',
+    fee: consultationFee,
+    paymentMethod: paymentMethod || 'cash',
+    upiRef: upiRef || undefined,
+    cashierName: userName,
+    shift: activeShift.shiftType,
+    timestamp,
+    status: 'waiting_doctor',
+    consultationReceiptNo: invoiceNo,
+    isFollowUp,
+    followUpFreeUntil: patient.followUpUntil || undefined,
+    stageHistory: [
+      {
+        stage: 'registered_token_paid',
+        timestamp,
+        actorName: userName,
+        actorRole: 'Receptionist',
+        notes: isFollowUp
+          ? `Follow-up visit - consultation fee waived (₹0). Free follow-up window valid until ${patient.followUpUntil}.`
+          : `Consultation fee ₹${doctor.consultationFee} received via ${(paymentMethod || 'cash').toUpperCase()}`,
+      },
+      {
+        stage: 'waiting_doctor',
+        timestamp,
+        actorName: userName,
+        actorRole: 'Receptionist',
+        notes: `Token ${tokenNumber} issued and queued for ${doctor.name}`,
+      },
+    ],
+    prescriptions: [],
+    procedureOrders: [],
+  };
+
+  // A PAID consultation restarts the 14-day follow-up clock.
+  if (!isFollowUp) {
+    patient.lastConsultationDate = today;
+    patient.followUpUntil = computeFollowUpUntil(today);
+  }
+
+  clinicStore.finalizeInvoiceDocument(consultationBill);
+  clinicStore.bills.unshift(consultationBill);
+  clinicStore.visits.unshift(newVisit);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    isFollowUp ? 'CREATE_TOKEN_FOLLOW_UP' : 'CREATE_TOKEN_PAYMENT',
+    `Token: ${tokenNumber}`,
+    isFollowUp
+      ? `Free follow-up visit (₹0) issued for ${patient.name} (${patient.mrn}) with ${doctor.name}. Follow-up window valid until ${patient.followUpUntil}. Invoice: ${invoiceNo}`
+      : `Consultation fee ₹${doctor.consultationFee} collected via ${(paymentMethod || 'cash').toUpperCase()}${upiRef ? ` (Ref: ${upiRef})` : ''}. Issued token ${tokenNumber} for ${patient.name} (${patient.mrn}) with ${doctor.name}. Follow-up window extended to ${patient.followUpUntil}. Invoice: ${invoiceNo}`,
+    patient.mrn,
+    null,
+    { token: tokenNumber, invoiceNo, fee: consultationFee, isFollowUp, followUpUntil: patient.followUpUntil }
+  );
+
+  clinicStore.broadcastUpdate('TOKEN_CREATED', { visit: newVisit, bill: consultationBill });
+  res.status(201).json({ visit: newVisit, bill: consultationBill });
+});
+
+// ----------------------------------------------------
+// 4. DOCTOR CALL TOKEN & CONSULTATION
+// ----------------------------------------------------
+app.post('/api/tokens/:id/call', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { doctorId } = req.body;
+
+  const doctor = clinicStore.doctors.find((d) => d.id === doctorId);
+  if (!doctor) return res.status(400).json({ error: 'Doctor not found.' });
+
+  const visit = clinicStore.visits.find(
+    (v) => v.id === req.params.id && v.status === 'waiting_doctor'
+  );
+  if (!visit) {
+    return res.status(404).json({ error: 'Token not found in waiting queue.' });
+  }
+
+  const activeVisit = clinicStore.visits.find(
+    (v) => v.doctorId === doctorId && v.status === 'with_doctor'
+  );
+  if (activeVisit) {
+    return res.status(409).json({
+      error: `Token ${activeVisit.tokenNumber} is still in consultation. Finish it or return it to the queue before calling another patient.`,
+    });
+  }
+
+  // Check if doctor is already in a room
+  // First try: doctor's scheduled room if it is free
+  const docRoom = clinicStore.rooms.find((r) => r.id === doctor.roomId);
+  const doctorInScheduledRoom = docRoom && docRoom.occupiedByDoctorId === null;
+
+  // Find any room that's completely free
+  let freeRoom = clinicStore.rooms.find((r) => r.occupiedByDoctorId === null);
+
+  if (doctorInScheduledRoom) {
+    // Use the scheduled room when it is free.
+    freeRoom = docRoom!;
+  } else if (freeRoom) {
+    // The scheduled room is occupied; use another free room.
+    // freeRoom already identified above
+  } else {
+    // No room at all is free — return clear error showing room status
+    const roomStatus = clinicStore.rooms.map((r) => ({
+      roomId: r.id,
+      roomName: r.name,
+      occupiedBy: r.occupiedByDoctorId ? clinicStore.doctors.find((d) => d.id === r.occupiedByDoctorId)?.name : 'Free',
+    }));
+    return res.status(409).json({
+      error: 'Both Room 1 and Room 2 are currently occupied.',
+      roomStatus,
+      message: 'Please finish the ongoing consultation in the occupied room before calling a new patient.',
+    });
+  }
+
+  const timestamp = new Date().toISOString();
+
+  // Assign room
+  freeRoom.occupiedByDoctorId = doctor.id;
+  freeRoom.occupiedByDoctorName = doctor.name;
+  freeRoom.currentTokenNumber = visit.tokenNumber;
+  freeRoom.occupiedAt = timestamp;
+
+  visit.status = 'with_doctor';
+  visit.assignedRoom = freeRoom.name;
+  visit.calledAt = timestamp;
+  visit.stageHistory.push({
+    stage: 'with_doctor',
+    timestamp,
+    actorName: userName,
+    actorRole: 'Doctor',
+    notes: `Called into ${freeRoom.name}`,
+  });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'TOKEN_CALLED',
+    `Token: ${visit.tokenNumber}`,
+    `${doctor.name} called token ${visit.tokenNumber} into ${freeRoom.name}.`,
+    patient?.mrn,
+    { status: 'waiting_doctor' },
+    { status: 'with_doctor', room: freeRoom.name }
+  );
+
+  clinicStore.broadcastUpdate('TOKEN_CALLED', {
+    tokenNumber: visit.tokenNumber,
+    room: freeRoom.name,
+    doctorName: doctor.name,
+  });
+
+  res.json({ success: true, visit, room: freeRoom });
+});
+
+app.post('/api/tokens/:id/return-to-queue', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+  if (visit.status !== 'with_doctor') {
+    return res.status(409).json({ error: 'Only an active consultation can be returned to the queue.' });
+  }
+
+  const timestamp = new Date().toISOString();
+  const previousRoom = visit.assignedRoom;
+  const occupiedRoom = clinicStore.rooms.find(
+    (room) => room.occupiedByDoctorId === visit.doctorId && room.currentTokenNumber === visit.tokenNumber
+  );
+  if (occupiedRoom) {
+    occupiedRoom.occupiedByDoctorId = null;
+    occupiedRoom.occupiedByDoctorName = null;
+    occupiedRoom.currentTokenNumber = null;
+    occupiedRoom.occupiedAt = null;
+  }
+
+  visit.status = 'waiting_doctor';
+  visit.assignedRoom = undefined;
+  visit.calledAt = undefined;
+  visit.stageHistory.push({
+    stage: 'waiting_doctor',
+    timestamp,
+    actorName: userName,
+    actorRole: 'Doctor',
+    notes: 'Returned to the waiting queue before consultation was saved.',
+  });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'TOKEN_RETURNED_TO_QUEUE',
+    `Token: ${visit.tokenNumber}`,
+    `Returned ${visit.tokenNumber} to the waiting queue without saving the current case-sheet draft.`,
+    patient?.mrn,
+    { status: 'with_doctor', room: previousRoom },
+    { status: 'waiting_doctor' }
+  );
+
+  clinicStore.broadcastUpdate('TOKEN_RETURNED_TO_QUEUE', { visitId: visit.id });
+  res.json({ success: true, visit });
+});
+
+app.post('/api/tokens/:id/case-sheet', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  const oldSheet = visit.caseSheet;
+
+  visit.caseSheet = {
+    ...req.body,
+    savedAt: new Date().toISOString(),
+  };
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'SAVE_CASE_SHEET',
+    `Token: ${visit.tokenNumber}`,
+    `Saved clinical case sheet for ${patient?.name || 'patient'}. Diagnosis: "${visit.caseSheet?.diagnosis || 'Pending'}"`,
+    patient?.mrn,
+    oldSheet,
+    visit.caseSheet
+  );
+
+  clinicStore.broadcastUpdate('CASE_SHEET_SAVED', { visitId: visit.id, caseSheet: visit.caseSheet });
+  res.json(visit);
+});
+
+app.post('/api/tokens/:id/prescriptions', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  const { prescriptions } = req.body;
+
+  const oldPrescriptions = [...(visit.prescriptions || [])];
+  visit.prescriptions = (prescriptions || []).map((inc: PrescribedMedicine, idx: number) => {
+    const oldMed = oldPrescriptions.find(
+      (o, oIdx) => oIdx === idx && (o.drugId === inc.drugId || o.drugName === inc.drugName)
+    ) || oldPrescriptions.find((o) => (inc.drugId && o.drugId === inc.drugId) || o.drugName === inc.drugName);
+    if (oldMed && (oldMed.dispensed || oldMed.billed)) {
+      return {
+        ...inc,
+        billed: oldMed.billed,
+        billInvoiceNo: oldMed.billInvoiceNo,
+        dispensed: oldMed.dispensed,
+        qtyToDispense: oldMed.qtyToDispense,
+        qtyDispensed: oldMed.qtyDispensed,
+        dispensedAt: oldMed.dispensedAt,
+        dispensedBy: oldMed.dispensedBy,
+        dispensedBatchNumber: oldMed.dispensedBatchNumber,
+        dispensedBatchExpiry: oldMed.dispensedBatchExpiry,
+      };
+    }
+    return inc;
+  });
+
+  // Check if any medicine dose or quantity was edited
+  const doseChanges: string[] = [];
+  visit.prescriptions.forEach((newMed) => {
+    const oldMed = oldPrescriptions.find((o) => o.drugName === newMed.drugName);
+    if (oldMed && oldMed.dose !== newMed.dose) {
+      doseChanges.push(`${newMed.drugName}: dose "${oldMed.dose}" -> "${newMed.dose}"`);
+    }
+  });
+
+  const isDoseEdit = doseChanges.length > 0;
+  const actionName = isDoseEdit ? 'EDIT_PRESCRIPTION_DOSE' : 'UPDATE_PRESCRIPTIONS';
+  const outsideCount = visit.prescriptions.filter((p) => p.isOutsideMedicine).length;
+  const inHouseCount = visit.prescriptions.length - outsideCount;
+
+  const detailMsg = isDoseEdit
+    ? `Doctor edited dose: ${doseChanges.join('; ')}.`
+    : `Doctor saved prescription (${visit.prescriptions.length} items: ${inHouseCount} clinic, ${outsideCount} outside) for ${patient?.name || 'patient'}.`;
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    actionName,
+    `Token: ${visit.tokenNumber}`,
+    detailMsg,
+    patient?.mrn,
+    { count: oldPrescriptions.length, items: oldPrescriptions },
+    { count: visit.prescriptions.length, items: visit.prescriptions }
+  );
+
+  clinicStore.broadcastUpdate('PRESCRIPTIONS_UPDATED', {
+    visitId: visit.id,
+    tokenNumber: visit.tokenNumber,
+    prescriptions: visit.prescriptions,
+  });
+
+  res.json(visit);
+});
+
+app.post('/api/tokens/:id/procedures', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  const incomingOrders: PrescribedProcedure[] = req.body.procedureOrders || [];
+
+  // Check rule: A GIVEN order cannot go back to UNBILLED or be deleted
+  const existingGivenOrders = visit.procedureOrders.filter((p) => p.status === 'GIVEN' || p.nurseGiven);
+  for (const given of existingGivenOrders) {
+    const incomingMatch = incomingOrders.find((i) => i.procedureId === given.procedureId);
+    if (!incomingMatch) {
+      return res.status(400).json({
+        error: `CANNOT REMOVE COMPLETED ORDER: Procedure "${given.name}" has already been GIVEN to the patient and cannot be deleted.`,
+      });
+    }
+  }
+
+  // Preserve existing status for orders
+  const mergedOrders: PrescribedProcedure[] = incomingOrders.map((inc) => {
+    const existing = visit.procedureOrders.find((p) => p.procedureId === inc.procedureId);
+    if (existing) {
+      if (existing.status === 'GIVEN' || existing.nurseGiven) {
+        return {
+          ...inc,
+          status: 'GIVEN',
+          billed: true,
+          billInvoiceNo: existing.billInvoiceNo,
+          nurseGiven: true,
+          nurseGivenAt: existing.nurseGivenAt,
+          nurseName: existing.nurseName,
+          nurseNote: existing.nurseNote,
+        };
+      }
+      if (existing.status === 'BILLED' || existing.billed) {
+        return {
+          ...inc,
+          status: 'BILLED',
+          billed: true,
+          billInvoiceNo: existing.billInvoiceNo,
+          nurseGiven: false,
+        };
+      }
+    }
+
+    // Newly prescribed procedure order: initial status is UNBILLED
+    clinicStore.addAuditLog(
+      role,
+      userName,
+      'ORDER_PROCEDURE',
+      `Order: ${inc.name} (Token ${visit.tokenNumber})`,
+      `Prescribed procedure order "${inc.name}" (Qty: ${inc.qty}) for ${patient?.name || 'patient'}. Status: UNBILLED.`,
+      patient?.mrn,
+      null,
+      { status: 'UNBILLED', name: inc.name, qty: inc.qty, unitPrice: inc.unitPrice, totalPrice: inc.totalPrice }
+    );
+
+    return {
+      ...inc,
+      status: 'UNBILLED',
+      billed: false,
+      nurseGiven: false,
+    };
+  });
+
+  visit.procedureOrders = mergedOrders;
+
+  clinicStore.broadcastUpdate('PROCEDURES_UPDATED', { visitId: visit.id, procedureOrders: visit.procedureOrders });
+  res.json(visit);
+});
+
+app.post('/api/tokens/:id/labs', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  const incomingOrders: PrescribedLabTest[] = req.body.labOrders || [];
+  visit.labOrders = visit.labOrders || [];
+  visit.labOrders = incomingOrders.map((inc) => {
+    const priority = inc.priority === 'STAT' ? 'STAT' : 'ROUTINE';
+    const existing = (visit.labOrders || []).find((item) => item.labTestId === inc.labTestId);
+    if (existing?.billed) {
+      return {
+        ...existing,
+        notes: inc.notes ?? existing.notes,
+        priority: inc.priority ? priority : existing.priority,
+      };
+    }
+    clinicStore.addAuditLog(
+      role,
+      userName,
+      'ORDER_LAB_TEST',
+      `Lab test: ${inc.name} (Token ${visit.tokenNumber})`,
+      `Doctor ordered laboratory test "${inc.name}"${priority === 'STAT' ? ' [STAT / URGENT]' : ''} for ${patient?.name || 'patient'}.`,
+      patient?.mrn,
+      null,
+      { status: 'UNBILLED', name: inc.name, totalPrice: inc.totalPrice, priority }
+    );
+    return { ...inc, priority, status: 'UNBILLED', billed: false, collected: false, reported: false };
+  });
+  clinicStore.broadcastUpdate('LAB_ORDERS_UPDATED', { visitId: visit.id, labOrders: visit.labOrders });
+  res.json(visit);
+});
+
+app.post('/api/tokens/:id/finish-consultation', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const visit = clinicStore.visits.find((v) => v.id === req.params.id);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+
+  const timestamp = new Date().toISOString();
+  let nextStage: PatientStage = 'completed';
+  let nextNotes = 'Consultation completed.';
+
+  const hasUnbilledProcedures = visit.procedureOrders.some((procedure) => procedure.status === 'UNBILLED' || (!procedure.billed && procedure.status !== 'GIVEN'));
+  const hasUnbilledLabs = (visit.labOrders || []).some((lab) => lab.status === 'UNBILLED' || (!lab.billed && lab.status !== 'REPORTED'));
+  const hasProcedures = visit.procedureOrders.length > 0;
+  const hasInHousePharmacyMeds = visit.prescriptions.some((p) => !p.isOutsideMedicine && !p.dispensed);
+
+  if (hasUnbilledProcedures || hasUnbilledLabs) {
+    nextStage = 'procedure_billing_pending';
+    nextNotes = 'Sent to reception counter for combined procedure and laboratory billing.';
+  } else if (hasProcedures && visit.procedureOrders.some((p) => !p.nurseGiven)) {
+    nextStage = 'nurse_check_pending';
+    nextNotes = 'Sent to treatment room for nurse execution.';
+  } else if (hasInHousePharmacyMeds) {
+    nextStage = 'waiting_pharmacy';
+    nextNotes = 'Sent to pharmacy counter for medicine dispensing.';
+  }
+
+  // Release room
+  clinicStore.rooms.forEach((r) => {
+    if (r.currentTokenNumber === visit.tokenNumber || r.occupiedByDoctorId === visit.doctorId) {
+      r.occupiedByDoctorId = null;
+      r.occupiedByDoctorName = null;
+      r.currentTokenNumber = null;
+      r.occupiedAt = null;
+    }
+  });
+
+  visit.status = nextStage;
+  if (nextStage === 'completed') visit.completedAt = timestamp;
+  visit.stageHistory.push({
+    stage: nextStage,
+    timestamp,
+    actorName: userName,
+    actorRole: 'Doctor',
+    notes: nextNotes,
+  });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'FINISH_CONSULTATION',
+    `Token: ${visit.tokenNumber}`,
+    `Doctor finished consultation. Room released. Routed to stage: ${nextStage}.`,
+    patient?.mrn,
+    { status: 'with_doctor' },
+    { status: nextStage }
+  );
+
+  clinicStore.broadcastUpdate('CONSULTATION_FINISHED', { visitId: visit.id, nextStage });
+  res.json({ success: true, visit, nextStage });
+});
+
+// ----------------------------------------------------
+// 5A. STANDALONE WALK-IN LAB BILLING
+// ----------------------------------------------------
+app.post('/api/bills/lab/walk-in', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { patientId, name, age, sex, phone, labTestIds, paymentMethod, upiRef, referringDoctorName } = req.body;
+  if (!Array.isArray(labTestIds) || labTestIds.length === 0) return res.status(400).json({ error: 'Select at least one laboratory test.' });
+
+  let patient = patientId ? clinicStore.patients.find((p) => p.id === patientId) : undefined;
+  if (!patient) {
+    if (!name?.trim() || !age || !phone?.trim()) return res.status(400).json({ error: 'Patient name, age, and phone are required for a walk-in lab bill.' });
+    patient = {
+      id: `pat-${Date.now()}`,
+      mrn: `PJ-${String(clinicStore.patients.length + 1).padStart(6, '0')}`,
+      name: name?.trim() || 'Walk-in Customer', age: Number(age) || 0, sex: sex || 'Male',
+      phone: phone.trim().startsWith('+91') ? phone.trim() : `+91 ${phone.trim()}`,
+      allergies: [], pastHistory: '', registeredAt: new Date().toISOString(),
+    };
+    clinicStore.patients.unshift(patient);
+    clinicStore.addAuditLog(role, userName, 'REGISTER_WALK_IN_LAB_PATIENT', `Patient: ${patient.name} (${patient.mrn})`, 'Walk-in patient registered for laboratory billing without consultation.', patient.mrn, null, patient);
+  }
+
+  const tests = labTestIds.map((id: string) => clinicStore.labTests.find((test) => test.id === id)).filter(Boolean) as typeof clinicStore.labTests;
+  if (tests.length !== labTestIds.length) return res.status(400).json({ error: 'One or more selected laboratory tests are invalid.' });
+  const cleanReferringDoctor = typeof referringDoctorName === 'string' && referringDoctorName.trim()
+    ? referringDoctorName.trim()
+    : 'Walk-in / Self-Referred';
+  const timestamp = new Date().toISOString();
+  const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('LAB', timestamp);
+  const activeShift = clinicStore.shifts.find((s) => s.department === 'reception' && s.status === 'open') || clinicStore.shifts[0];
+  const labOrders: PrescribedLabTest[] = tests.map((test) => ({
+    labTestId: test.id, name: test.name, unitPrice: test.price, qty: 1, totalPrice: test.price,
+    status: 'BILLED', billInvoiceNo: invoiceNo, billed: true, collected: false, reported: false,
+  }));
+  const subtotal = labOrders.reduce((sum, item) => sum + item.totalPrice, 0);
+  const labVisit: TokenVisit = {
+    id: `lab-vis-${Date.now()}`, tokenNumber: `LAB-${String(clinicStore.visits.filter((v) => v.tokenNumber.startsWith('LAB-')).length + 1).padStart(3, '0')}`,
+    patientId: patient.id, doctorId: 'walk-in', isWalkInLab: true, referringDoctorName: cleanReferringDoctor,
+    reason: 'Walk-in laboratory testing', fee: 0,
+    paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined, cashierName: userName,
+    shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'completed', completedAt: timestamp,
+    stageHistory: [{ stage: 'completed', timestamp, actorName: userName, actorRole: 'Receptionist', notes: `Standalone walk-in laboratory bill issued (${cleanReferringDoctor}); no consultation required.` }],
+    prescriptions: [], procedureOrders: [], labOrders, consultationReceiptNo: invoiceNo,
+  };
+  const labBill: Bill = {
+    id: `bill-${Date.now()}`, invoiceNo, ...documentAllocation, type: 'lab', visitId: labVisit.id, patientId: patient.id,
+    patientName: patient.name, patientMrn: patient.mrn, patientAge: patient.age, patientSex: patient.sex,
+    doctorName: cleanReferringDoctor,
+    items: labOrders.map((item) => ({ name: item.name, qty: item.qty, unitPrice: item.unitPrice, total: item.totalPrice })),
+    subtotal, taxableAmount: subtotal, cgstAmount: 0, sgstAmount: 0, isGstExempt: true, tax: 0, total: subtotal, paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined,
+    cashierName: userName, shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'paid',
+  };
+  clinicStore.visits.unshift(labVisit);
+  clinicStore.finalizeInvoiceDocument(labBill);
+  clinicStore.bills.unshift(labBill);
+  clinicStore.addAuditLog(role, userName, 'BILL_WALK_IN_LABS', `Invoice: ${invoiceNo}`, `Standalone walk-in laboratory bill ₹${subtotal} paid via ${(paymentMethod || 'cash').toUpperCase()} for ${patient.name} (${cleanReferringDoctor}). Tests: ${labOrders.map((item) => item.name).join(', ')}`, patient.mrn, null, { invoiceNo, total: subtotal, labVisitId: labVisit.id, referringDoctorName: cleanReferringDoctor });
+  clinicStore.broadcastUpdate('WALK_IN_LAB_BILLED', { bill: labBill, visitId: labVisit.id, invoiceNo });
+  res.status(201).json({ bill: labBill, visit: labVisit, patient });
+});
+
+// ----------------------------------------------------
+// 5. PROCEDURE BILLING (RECEPTION SECOND VISIT)
+// ----------------------------------------------------
+app.post('/api/bills/procedure', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { visitId, paymentMethod, upiRef, discountReason } = req.body;
+  const requestedDiscount = Number(req.body.discountAmount || 0);
+  const visit = clinicStore.visits.find((v) => v.id === visitId);
+  const patient = clinicStore.patients.find((p) => p.id === visit?.patientId);
+  if (!visit || !patient) return res.status(400).json({ error: 'Visit or patient not found.' });
+
+  visit.labOrders = visit.labOrders || [];
+  const unbilledProcedures = visit.procedureOrders.filter((p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN'));
+  const unbilledLabs = visit.labOrders.filter((lab) => lab.status === 'UNBILLED' || (!lab.billed && lab.status !== 'REPORTED'));
+  if (!unbilledProcedures.length && !unbilledLabs.length) return res.status(400).json({ error: 'No unbilled procedure or laboratory items on this visit.' });
+
+  const timestamp = new Date().toISOString();
+  const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('REC', timestamp);
+  const billingItems = [
+    ...unbilledProcedures.map((item) => ({ name: `[Procedure] ${item.name}`, qty: item.qty, unitPrice: item.unitPrice, total: item.totalPrice })),
+    ...unbilledLabs.map((item) => ({ name: `[Lab] ${item.name}`, qty: item.qty, unitPrice: item.unitPrice, total: item.totalPrice })),
+  ];
+  const subtotal = billingItems.reduce((sum, item) => sum + item.total, 0);
+  const grant = patient.discount?.remainingUses ? patient.discount : undefined;
+  if (requestedDiscount > 0 && !grant && role !== 'admin') return res.status(403).json({ error: 'Only an administrator can apply an ad-hoc discount.' });
+  if (grant && requestedDiscount > 0) return res.status(400).json({ error: 'A saved patient discount is already available; do not submit an additional discount.' });
+  if (requestedDiscount < 0 || requestedDiscount > subtotal) return res.status(400).json({ error: 'Discount must be between ₹0 and the bill subtotal.' });
+  if (requestedDiscount > 0 && !String(discountReason || '').trim()) return res.status(400).json({ error: 'A discount reason is required.' });
+  const discountAmount = grant ? Math.min(subtotal, grant.type === 'percentage' ? subtotal * grant.value / 100 : grant.value) : requestedDiscount;
+  const appliedDiscountReason = grant?.reason || (discountAmount > 0 ? String(discountReason).trim() : undefined);
+  const total = Math.max(0, subtotal - discountAmount);
+  const activeShift = clinicStore.shifts.find((s) => s.department === 'reception' && s.status === 'open') || clinicStore.shifts[0];
+
+  const combinedBill: Bill = {
+    id: `bill-${Date.now()}`, invoiceNo, ...documentAllocation, type: 'procedure', visitId: visit.id, patientId: patient.id,
+    patientName: patient.name, patientMrn: patient.mrn, patientAge: patient.age, patientSex: patient.sex, items: billingItems, subtotal, taxableAmount: total, cgstAmount: 0, sgstAmount: 0, isGstExempt: true, discountAmount, discountReason: appliedDiscountReason, tax: 0, total,
+    paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined, cashierName: userName,
+    shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'paid'
+  };
+
+  if (grant) {
+    grant.remainingUses = 0;
+    clinicStore.addAuditLog(role, userName, 'APPLY_PATIENT_DISCOUNT', `Invoice: ${invoiceNo}`, `Applied ₹${discountAmount.toFixed(2)} patient discount to procedure/lab invoice ${invoiceNo}. Grant reason: ${grant.reason}.`, patient.mrn, { remainingUses: 1 }, { remainingUses: 0, discountAmount, invoiceNo });
+  }
+  unbilledProcedures.forEach((p) => { p.status = 'BILLED'; p.billed = true; p.billInvoiceNo = invoiceNo; });
+  unbilledLabs.forEach((lab) => {
+    lab.status = 'BILLED'; lab.billed = true; lab.billInvoiceNo = invoiceNo;
+    clinicStore.addAuditLog(role, userName, 'BILL_LAB_ORDER', `Lab test: ${lab.name} (Token ${visit.tokenNumber})`, `Lab test "${lab.name}" billed on invoice ${invoiceNo}.`, patient.mrn, { status: 'UNBILLED' }, { status: 'BILLED', billInvoiceNo: invoiceNo });
+  });
+
+  const nextStage: PatientStage = unbilledProcedures.length > 0
+    ? 'nurse_check_pending'
+    : (visit.prescriptions.some((p) => !p.isOutsideMedicine && !p.dispensed) ? 'waiting_pharmacy' : 'completed');
+  visit.status = nextStage;
+  visit.procedureBillId = invoiceNo;
+  visit.stageHistory.push({ stage: nextStage, timestamp, actorName: userName, actorRole: 'Receptionist', notes: `Combined procedure/lab invoice ${invoiceNo} (₹${subtotal}) collected via ${(paymentMethod || 'cash').toUpperCase()}.` });
+  clinicStore.finalizeInvoiceDocument(combinedBill);
+  clinicStore.bills.unshift(combinedBill);
+  clinicStore.addAuditLog(role, userName, 'BILL_PROCEDURES_AND_LABS', `Invoice: ${invoiceNo}`, `Combined procedure/lab bill ₹${subtotal}${discountAmount > 0 ? ` less ₹${discountAmount} discount (${String(discountReason).trim()})` : ''}; net ₹${total} paid via ${(paymentMethod || 'cash').toUpperCase()} for token ${visit.tokenNumber} (${patient.name}).`, patient.mrn, null, { invoiceNo, subtotal, discountAmount, discountReason: discountAmount > 0 ? String(discountReason).trim() : undefined, total });
+  clinicStore.broadcastUpdate('PROCEDURE_AND_LAB_BILLED', { bill: combinedBill, visitId: visit.id, invoiceNo });
+  res.status(201).json({ bill: combinedBill, visit });
+});
+
+// ----------------------------------------------------
+// LABORATORY RESULT WORKFLOW
+// ----------------------------------------------------
+app.post('/api/labs/:visitId/:labTestId/collected', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['laboratory', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only laboratory staff or administrators can record sample collection.' });
+  }
+  const visit = clinicStore.visits.find((v) => v.id === req.params.visitId);
+  const lab = visit?.labOrders?.find((item) => item.labTestId === req.params.labTestId);
+  if (!visit || !lab) return res.status(404).json({ error: 'Visit or laboratory order not found.' });
+  if (!lab.billed) return res.status(400).json({ error: 'Laboratory test must be billed before sample collection.' });
+
+  const catalogueItem = clinicStore.labTests.find((t) => t.id === lab.labTestId);
+  const requestedSampleId = typeof req.body?.sampleId === 'string' ? req.body.sampleId.trim().slice(0, 40) : '';
+  const requestedSampleType = typeof req.body?.sampleType === 'string' ? req.body.sampleType.trim().slice(0, 60) : '';
+  const generatedSampleId = `SMP-${new Date().toISOString().slice(2, 10).replace(/-/g, '')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+
+  const collectedAt = new Date().toISOString();
+  const wasRejected = Boolean(lab.sampleRejected);
+  lab.status = lab.reported ? 'REPORTED' : 'COLLECTED';
+  lab.collected = true;
+  lab.collectedAt = wasRejected ? collectedAt : (lab.collectedAt || collectedAt);
+  lab.collectedBy = wasRejected ? userName : (lab.collectedBy || userName);
+  lab.sampleId = requestedSampleId || (wasRejected ? generatedSampleId : (lab.sampleId || generatedSampleId));
+  lab.sampleType = requestedSampleType || lab.sampleType || catalogueItem?.sample || 'Standard Specimen';
+  lab.sampleRejected = false;
+  lab.rejectionReason = undefined;
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    wasRejected ? 'RECOLLECT_LAB_SAMPLE' : 'COLLECT_LAB_SAMPLE',
+    `Lab test: ${lab.name} (Token ${visit.tokenNumber})`,
+    `${wasRejected ? 'Sample re-collected' : 'Sample collected'} for laboratory test "${lab.name}" (${lab.sampleId}) by ${userName}.`,
+    patient?.mrn,
+    { collected: false, wasRejected },
+    { collected: true, collectedAt: lab.collectedAt, sampleId: lab.sampleId, sampleType: lab.sampleType }
+  );
+  clinicStore.broadcastUpdate('LAB_SAMPLE_COLLECTED', { visitId: visit.id, labTestId: lab.labTestId, sampleId: lab.sampleId });
+  res.json({ success: true, visit });
+});
+
+app.post('/api/labs/:visitId/:labTestId/reject', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['laboratory', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only laboratory staff or administrators can reject laboratory specimens.' });
+  }
+  const visit = clinicStore.visits.find((v) => v.id === req.params.visitId);
+  const lab = visit?.labOrders?.find((item) => item.labTestId === req.params.labTestId);
+  if (!visit || !lab) return res.status(404).json({ error: 'Visit or laboratory order not found.' });
+  if (!lab.billed) return res.status(400).json({ error: 'Only billed laboratory tests can have a specimen rejected.' });
+  if (lab.reported) return res.status(400).json({ error: 'Cannot reject specimen after results have been reported. Use result amendment instead.' });
+
+  const reason = String(req.body?.reason || '').trim();
+  if (!reason) return res.status(400).json({ error: 'Specimen rejection reason is required.' });
+
+  const now = new Date().toISOString();
+  const prevSampleId = lab.sampleId;
+  lab.rejectionHistory = lab.rejectionHistory || [];
+  lab.rejectionHistory.push({ reason, rejectedAt: now, rejectedBy: userName });
+  lab.sampleRejected = true;
+  lab.rejectionReason = reason;
+  lab.rejectedAt = now;
+  lab.rejectedBy = userName;
+  lab.collected = false;
+  lab.collectedAt = undefined;
+  lab.collectedBy = undefined;
+  lab.sampleId = undefined;
+  lab.status = 'BILLED';
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'REJECT_LAB_SAMPLE',
+    `Lab test: ${lab.name} (Token ${visit.tokenNumber})`,
+    `Specimen rejected for "${lab.name}"${prevSampleId ? ` (${prevSampleId})` : ''}. Reason: ${reason}. Recollection required.`,
+    patient?.mrn,
+    { collected: true, sampleId: prevSampleId },
+    { sampleRejected: true, rejectionReason: reason, rejectedAt: now }
+  );
+  clinicStore.broadcastUpdate('LAB_SAMPLE_REJECTED', { visitId: visit.id, labTestId: lab.labTestId, reason });
+  res.json({ success: true, visit });
+});
+
+const ALLOWED_LAB_MIME_TYPES = new Set(['application/pdf', 'image/png', 'image/jpeg', 'image/webp']);
+const MAX_LAB_ATTACHMENT_BYTES = 5 * 1024 * 1024;
+
+function isAllowedMagicBytes(mimeType: string, buffer: Buffer): boolean {
+  if (buffer.length < 12) return false;
+  if (mimeType === 'application/pdf') return buffer.subarray(0, 5).toString('ascii') === '%PDF-';
+  if (mimeType === 'image/png') return buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47;
+  if (mimeType === 'image/jpeg') return buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff;
+  if (mimeType === 'image/webp') return buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP';
+  return false;
+}
+
+app.get('/api/lab-attachments/:id', (req: Request, res: Response) => {
+  const att = clinicStore.labAttachments.get(req.params.id);
+  if (!att) return res.status(404).json({ error: 'Laboratory attachment not found.' });
+  res.setHeader('Content-Type', att.mimeType);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Security-Policy', "default-src 'none'");
+  res.setHeader('Content-Disposition', `inline; filename="${att.fileName}"`);
+  res.send(att.buffer);
+});
+
+app.post('/api/labs/:visitId/:labTestId/report', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['laboratory', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only laboratory staff or administrators can upload laboratory results.' });
+  }
+  const visit = clinicStore.visits.find((v) => v.id === req.params.visitId);
+  const lab = visit?.labOrders?.find((item) => item.labTestId === req.params.labTestId);
+  if (!visit || !lab) return res.status(404).json({ error: 'Visit or laboratory order not found.' });
+  if (!lab.billed) return res.status(400).json({ error: 'Laboratory test must be billed before reporting.' });
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  const catalogueItem = clinicStore.labTests.find((t) => t.id === lab.labTestId);
+  const {
+    resultSummary = '',
+    resultAttachment = '',
+    parameterResults: rawParamInputs,
+    attachmentFile,
+    amendmentReason,
+    verifyOnSave,
+  } = req.body || {};
+
+  let evaluatedParameters: LabParameterResult[] | undefined;
+  if (Array.isArray(rawParamInputs) && rawParamInputs.length > 0 && catalogueItem?.parameters?.length) {
+    evaluatedParameters = catalogueItem.parameters
+      .map((paramDef) => {
+        const match = rawParamInputs.find((entry: { parameterId?: string }) => entry?.parameterId === paramDef.id);
+        const val = match?.value !== undefined ? String(match.value) : '';
+        if (!val.trim()) return null;
+        return evaluateParameterResult(paramDef, val, patient?.age, patient?.sex);
+      })
+      .filter(Boolean) as LabParameterResult[];
+  }
+
+  let storedAttachmentPath = typeof resultAttachment === 'string' ? resultAttachment.trim() : '';
+  let storedAttachmentName = lab.attachmentName;
+  let storedAttachmentMime = lab.attachmentMimeType;
+
+  if (attachmentFile && typeof attachmentFile === 'object') {
+    const mimeType = String(attachmentFile.mimeType || '').trim().toLowerCase();
+    const rawBase64 = String(attachmentFile.dataBase64 || '').trim();
+    const rawFileName = String(attachmentFile.fileName || 'report').trim();
+
+    if (!ALLOWED_LAB_MIME_TYPES.has(mimeType)) {
+      return res.status(400).json({ error: 'Only PDF, PNG, JPEG, or WEBP attachments are supported.' });
+    }
+    const base64Body = rawBase64.includes(',') ? rawBase64.split(',').pop() || '' : rawBase64;
+    const buffer = Buffer.from(base64Body, 'base64');
+    if (buffer.length === 0 || buffer.length > MAX_LAB_ATTACHMENT_BYTES) {
+      return res.status(400).json({ error: 'Attachment file must be between 1 byte and 5 MB.' });
+    }
+    if (!isAllowedMagicBytes(mimeType, buffer)) {
+      return res.status(400).json({ error: 'Attachment file signature does not match its declared file type.' });
+    }
+
+    const safeFileName = path.basename(rawFileName).replace(/[^a-zA-Z0-9._-]/g, '_').slice(0, 120) || 'lab-report';
+    const attId = `att-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    clinicStore.labAttachments.set(attId, {
+      id: attId,
+      fileName: safeFileName,
+      mimeType,
+      buffer,
+      uploadedAt: new Date().toISOString(),
+    });
+    storedAttachmentPath = `/api/lab-attachments/${attId}`;
+    storedAttachmentName = safeFileName;
+    storedAttachmentMime = mimeType;
+  }
+
+  const autoSummary = evaluatedParameters && evaluatedParameters.length > 0 ? formatStructuredSummary(evaluatedParameters) : '';
+  const finalSummary = String(resultSummary || '').trim() || autoSummary;
+
+  if (!finalSummary && !storedAttachmentPath && (!evaluatedParameters || evaluatedParameters.length === 0)) {
+    return res.status(400).json({ error: 'Enter structured parameter values, a result summary, or attach a PDF/image report.' });
+  }
+
+  const wasAlreadyReported = Boolean(lab.reported);
+  const cleanAmendmentReason = typeof amendmentReason === 'string' ? amendmentReason.trim() : '';
+  if (wasAlreadyReported && !cleanAmendmentReason) {
+    return res.status(400).json({ error: 'Please specify an amendment reason when updating an already reported result.' });
+  }
+
+  const hasCritical = Boolean(evaluatedParameters?.some((r) => r.flag === 'CRITICAL_LOW' || r.flag === 'CRITICAL_HIGH'));
+  const hasAbnormal = hasCritical || Boolean(evaluatedParameters?.some((r) => r.flag && r.flag !== 'NORMAL'));
+
+  const now = new Date().toISOString();
+  const collectedTs = lab.collectedAt || now;
+  const startMs = new Date(collectedTs).getTime();
+  const endMs = new Date(now).getTime();
+  const tatMinutes = Number.isFinite(startMs) && endMs >= startMs ? Math.max(1, Math.round((endMs - startMs) / 60000)) : 1;
+
+  lab.status = 'REPORTED';
+  lab.collected = true;
+  lab.collectedAt = collectedTs;
+  lab.collectedBy = lab.collectedBy || userName;
+  lab.sampleId = lab.sampleId || `SMP-${now.slice(2, 10).replace(/-/g, '')}-${String(Math.floor(1000 + Math.random() * 9000))}`;
+  lab.sampleType = lab.sampleType || catalogueItem?.sample || 'Standard Specimen';
+  lab.sampleRejected = false;
+  lab.reported = true;
+  lab.parameterResults = evaluatedParameters && evaluatedParameters.length > 0 ? evaluatedParameters : undefined;
+  lab.hasAbnormal = hasAbnormal;
+  lab.hasCritical = hasCritical;
+  lab.resultSummary = finalSummary || undefined;
+  lab.resultAttachment = storedAttachmentPath || undefined;
+  lab.attachmentName = storedAttachmentPath ? storedAttachmentName : undefined;
+  lab.attachmentMimeType = storedAttachmentPath ? storedAttachmentMime : undefined;
+  lab.reportedAt = now;
+  lab.reportedBy = userName;
+  lab.tatMinutes = tatMinutes;
+
+  if (wasAlreadyReported) {
+    lab.revisionCount = (lab.revisionCount || 0) + 1;
+    lab.isAmended = true;
+    lab.amendmentReason = cleanAmendmentReason;
+    lab.verified = Boolean(verifyOnSave);
+    lab.verifiedAt = verifyOnSave ? now : undefined;
+    lab.verifiedBy = verifyOnSave ? userName : undefined;
+    // Clear prior critical acknowledgement if values changed on amendment
+    lab.criticalAcknowledgedAt = undefined;
+    lab.criticalAcknowledgedBy = undefined;
+    lab.criticalAckNote = undefined;
+  } else if (verifyOnSave) {
+    lab.verified = true;
+    lab.verifiedAt = now;
+    lab.verifiedBy = userName;
+  }
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    wasAlreadyReported ? 'AMEND_LAB_RESULT' : 'UPLOAD_LAB_RESULT',
+    `Lab test: ${lab.name} (Token ${visit.tokenNumber})`,
+    `${wasAlreadyReported ? `Amended lab result (Rev #${lab.revisionCount}, Reason: ${cleanAmendmentReason})` : 'Laboratory result uploaded'} for "${lab.name}"${hasCritical ? ' [CRITICAL VALUES FLAGGED]' : hasAbnormal ? ' [ABNORMAL VALUES FLAGGED]' : ''}${storedAttachmentName ? ` · Attachment: ${storedAttachmentName}` : ''}.`,
+    patient?.mrn,
+    { reported: wasAlreadyReported },
+    { reported: true, hasAbnormal, hasCritical, parameterCount: evaluatedParameters?.length || 0, verified: Boolean(lab.verified), tatMinutes }
+  );
+  clinicStore.broadcastUpdate('LAB_RESULT_REPORTED', { visitId: visit.id, labTestId: lab.labTestId, hasAbnormal, hasCritical });
+  res.json({ success: true, visit });
+});
+
+app.post('/api/labs/:visitId/:labTestId/verify', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['laboratory', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only laboratory staff or administrators can verify and sign off results.' });
+  }
+  const visit = clinicStore.visits.find((v) => v.id === req.params.visitId);
+  const lab = visit?.labOrders?.find((item) => item.labTestId === req.params.labTestId);
+  if (!visit || !lab) return res.status(404).json({ error: 'Visit or laboratory order not found.' });
+  if (!lab.reported) return res.status(400).json({ error: 'Results must be uploaded before verification sign-off.' });
+
+  const now = new Date().toISOString();
+  lab.verified = true;
+  lab.verifiedAt = now;
+  lab.verifiedBy = userName;
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'VERIFY_LAB_RESULT',
+    `Lab test: ${lab.name} (Token ${visit.tokenNumber})`,
+    `Verified and signed off laboratory report for "${lab.name}" (${lab.sampleId || 'Specimen'}).`,
+    patient?.mrn,
+    { verified: false },
+    { verified: true, verifiedAt: now, verifiedBy: userName }
+  );
+  clinicStore.broadcastUpdate('LAB_RESULT_VERIFIED', { visitId: visit.id, labTestId: lab.labTestId });
+  res.json({ success: true, visit });
+});
+
+app.post('/api/labs/:visitId/:labTestId/acknowledge-critical', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['doctor', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only doctors or administrators can acknowledge critical laboratory alerts.' });
+  }
+  const visit = clinicStore.visits.find((v) => v.id === req.params.visitId);
+  const lab = visit?.labOrders?.find((item) => item.labTestId === req.params.labTestId);
+  if (!visit || !lab) return res.status(404).json({ error: 'Visit or laboratory order not found.' });
+  if (!lab.reported || !lab.hasCritical) {
+    return res.status(400).json({ error: 'Critical acknowledgement applies only to reported tests with critical values.' });
+  }
+
+  const now = new Date().toISOString();
+  const note = typeof req.body?.note === 'string' ? req.body.note.trim().slice(0, 300) : '';
+  lab.criticalAcknowledgedAt = now;
+  lab.criticalAcknowledgedBy = userName;
+  lab.criticalAckNote = note || undefined;
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'ACKNOWLEDGE_CRITICAL_LAB',
+    `Lab test: ${lab.name} (Token ${visit.tokenNumber})`,
+    `Doctor ${userName} acknowledged critical values for "${lab.name}"${note ? ` · Note: ${note}` : ''}.`,
+    patient?.mrn,
+    { criticalAcknowledgedAt: null },
+    { criticalAcknowledgedAt: now, criticalAcknowledgedBy: userName, note: lab.criticalAckNote }
+  );
+  clinicStore.broadcastUpdate('LAB_CRITICAL_ACKNOWLEDGED', { visitId: visit.id, labTestId: lab.labTestId });
+  res.json({ success: true, visit });
+});
+
+// ----------------------------------------------------
+// 6. NURSE CHECK & EXECUTION
+// ----------------------------------------------------
+app.post('/api/procedures/:visitId/:procedureId/given', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { visitId, procedureId } = req.params;
+  const { note } = req.body;
+
+  const visit = clinicStore.visits.find((v) => v.id === visitId);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+
+  const proc = visit.procedureOrders.find((p) => p.procedureId === procedureId);
+  if (!proc) return res.status(404).json({ error: 'Procedure order not found.' });
+
+  const currentStatus = proc.status || (proc.nurseGiven ? 'GIVEN' : proc.billed ? 'BILLED' : 'UNBILLED');
+
+  // Rule: A GIVEN order cannot be given again or go back to UNBILLED
+  if (currentStatus === 'GIVEN') {
+    return res.status(400).json({
+      error: `ALREADY ADMINISTERED: Procedure "${proc.name}" has already been GIVEN.`,
+    });
+  }
+
+  // STAGE A RULE: Must be BILLED before it can be GIVEN!
+  if (currentStatus !== 'BILLED') {
+    return res.status(400).json({
+      error: `CANNOT ADMINISTER UNBILLED ITEM: "${proc.name}" has status "${currentStatus}". Reception procedure billing is required before administration!`,
+    });
+  }
+
+  // Cross-check: Mismatch with billed invoice check (supports Reception procedure bills and Pharmacy combined OP bills)
+  const procBill = clinicStore.bills.find(
+    (b) =>
+      !['voided', 'cancelled'].includes(b.status) &&
+      (b.type === 'procedure' || b.type === 'pharmacy') &&
+      (b.invoiceNo === proc.billInvoiceNo || b.visitId === visit.id || b.invoiceNo === visit.procedureBillId) &&
+      Boolean(getBilledItem(b.items, proc.name))
+  );
+  if (!procBill) {
+    return res.status(400).json({
+      error: `BILL MISMATCH: No matching paid invoice found for "${proc.name}" (Token ${visit.tokenNumber})!`,
+    });
+  }
+
+  const billedItem = getBilledItem(procBill.items, proc.name);
+  if (!billedItem || billedItem.qty < proc.qty) {
+    return res.status(400).json({
+      error: `QUANTITY MISMATCH: Prescribed ${proc.qty} of ${proc.name}, but invoice shows ${billedItem ? billedItem.qty : 0}. Reception must correct before administration.`,
+    });
+  }
+
+  const timestamp = new Date().toISOString();
+  const beforeStatus = proc.status;
+  proc.status = 'GIVEN';
+  proc.nurseGiven = true;
+  proc.nurseGivenAt = timestamp;
+  proc.nurseName = userName;
+  proc.nurseNote = note || 'Administered as per physician prescription';
+
+  // Check if all procedures are given
+  const allDone = visit.procedureOrders.every((p) => p.status === 'GIVEN' || p.nurseGiven);
+  if (allDone) {
+    const hasPharmacyMeds = visit.prescriptions.some((p) => !p.isOutsideMedicine && !p.dispensed);
+    const nextStage: PatientStage = hasPharmacyMeds ? 'waiting_pharmacy' : 'completed';
+    visit.status = nextStage;
+    if (nextStage === 'completed') visit.completedAt = timestamp;
+
+    visit.stageHistory.push({
+      stage: 'procedures_done',
+      timestamp,
+      actorName: userName,
+      actorRole: 'Nurse',
+      notes: `All procedure items completed. Next: ${hasPharmacyMeds ? 'Pharmacy' : 'Journey Completed'}.`,
+    });
+  }
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'GIVE_PROCEDURE_ORDER',
+    `Order: ${proc.name} (Token ${visit.tokenNumber})`,
+    `Order "${proc.name}" status changed from ${beforeStatus} to GIVEN by Nurse ${userName}.${note ? ` Note: ${note}` : ''}`,
+    patient?.mrn,
+    { status: beforeStatus, billInvoiceNo: proc.billInvoiceNo },
+    { status: 'GIVEN', billInvoiceNo: proc.billInvoiceNo, administeredBy: userName, administeredAt: timestamp }
+  );
+
+  clinicStore.broadcastUpdate('PROCEDURE_GIVEN', { visitId, procedureId });
+  res.json({ success: true, visit, allDone });
+});
+
+app.post('/api/procedures/:visitId/:procedureId/not-given', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { visitId, procedureId } = req.params;
+  const { reason } = req.body;
+
+  if (!reason || !reason.trim()) {
+    return res.status(400).json({ error: 'Reason for not giving procedure is required.' });
+  }
+
+  const visit = clinicStore.visits.find((v) => v.id === visitId);
+  const proc = visit?.procedureOrders.find((p) => p.procedureId === procedureId);
+  if (!visit || !proc) return res.status(404).json({ error: 'Order not found.' });
+
+  // Rule: A GIVEN order cannot go back to UNBILLED or be reversed
+  if (proc.status === 'GIVEN') {
+    return res.status(400).json({
+      error: `CANNOT REVERT GIVEN ORDER: Procedure "${proc.name}" was already administered. A GIVEN order cannot go back to UNBILLED.`,
+    });
+  }
+
+  proc.nurseGiven = false;
+  proc.nurseNote = `NOT GIVEN: ${reason.trim()}`;
+  proc.nurseName = userName;
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'NURSE_PROCEDURE_NOT_GIVEN',
+    `Token: ${visit.tokenNumber}`,
+    `Nurse ${userName} recorded NOT GIVEN for "${proc.name}". Reason: ${reason}`,
+    patient?.mrn,
+    null,
+    { procedureId, reason }
+  );
+
+  clinicStore.broadcastUpdate('PROCEDURE_NOT_GIVEN', { visitId, procedureId });
+  res.json({ success: true, visit });
+});
+
+// ----------------------------------------------------
+// 7. PHARMACY BATCH DISPENSING & BILLING
+// ----------------------------------------------------
+app.post('/api/pharmacy/dispense', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['pharmacist', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only Pharmacy counter staff or Admin can dispense medicines.' });
+  }
+
+  const visitId = typeof req.body?.visitId === 'string' ? req.body.visitId.trim() : '';
+  const medicineIndex = Number(req.body?.medicineIndex);
+  const { qty } = req.body;
+
+  if (!visitId || !Number.isInteger(medicineIndex) || medicineIndex < 0) {
+    return res.status(400).json({ error: 'Valid visitId and medicineIndex are required.' });
+  }
+
+  const visit = clinicStore.visits.find((v) => v.id === visitId);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+
+  const med = visit.prescriptions[medicineIndex];
+  if (!med) return res.status(404).json({ error: 'Medicine index invalid.' });
+
+  if (med.isOutsideMedicine) {
+    return res.status(400).json({ error: 'This is an outside medicine prescribed for retail purchase.' });
+  }
+
+  if (med.dispensed) {
+    return res.status(400).json({ error: `${med.drugName} has already been dispensed.` });
+  }
+
+  // BILL-FIRST ENFORCEMENT: Payment must be collected and PHM bill issued before physical dispensing
+  const invoiceRef = med.billInvoiceNo || visit.pharmacyBillId;
+  if (!med.billed && !visit.pharmacyBillId) {
+    return res.status(400).json({
+      error: `PAYMENT REQUIRED: Generate the pharmacy bill and collect payment for ${med.drugName} before dispensing.`,
+    });
+  }
+
+  const linkedBill = clinicStore.bills.find(
+    (b) =>
+      b.type === 'pharmacy' &&
+      (invoiceRef ? b.invoiceNo === invoiceRef : b.visitId === visit.id) &&
+      !['voided', 'cancelled', 'refunded'].includes(b.status)
+  );
+  if (!linkedBill) {
+    return res.status(400).json({
+      error: `ACTIVE PAID BILL REQUIRED: No active paid pharmacy bill found${invoiceRef ? ` (${invoiceRef})` : ''}. Collect payment before dispensing.`,
+    });
+  }
+
+  const qtyToDispense = Number(med.qtyToDispense) || Number(qty) || 1;
+  if (!Number.isInteger(qtyToDispense) || qtyToDispense <= 0) {
+    return res.status(400).json({ error: 'Invalid dispensing quantity.' });
+  }
+
+  const catalogDrug = clinicStore.drugs.find((d) => d.id === med.drugId || d.name === med.drugName);
+  if (!catalogDrug) {
+    return res.status(404).json({ error: 'Drug not found in catalogue.' });
+  }
+
+  // STAGE 5 FEFO BATCH SELECTION & EXPIRY RULES
+  const allDrugBatches = clinicStore.batches
+    .filter((b) => b.drugId === catalogDrug.id && !b.isWrittenOff && b.status !== 'written_off' && b.quantity > 0)
+    .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+
+  const earliestAnyBatch = allDrugBatches[0];
+  if (!earliestAnyBatch) {
+    return res.status(400).json({
+      error: `OUT OF STOCK: No available stock batch for ${catalogDrug.name}.`,
+    });
+  }
+
+  if (clinicStore.isExpired(earliestAnyBatch.expiryDate)) {
+    const validUnexpired = allDrugBatches.filter((b) => !clinicStore.isExpired(b.expiryDate));
+    if (validUnexpired.length === 0) {
+      return res.status(403).json({
+        error: `EXPIRY LOCK: Batch ${earliestAnyBatch.batchNumber} of ${catalogDrug.name} expired on ${earliestAnyBatch.expiryDate}. Expired batches are blocked from dispensing!`,
+      });
+    }
+  }
+
+  const validBatches = allDrugBatches.filter((b) => !clinicStore.isExpired(b.expiryDate));
+  const totalAvailable = validBatches.reduce((sum, b) => sum + b.quantity, 0);
+  if (totalAvailable < qtyToDispense) {
+    return res.status(400).json({
+      error: `INSUFFICIENT BATCH STOCK: ${catalogDrug.name} has only ${totalAvailable} valid unexpired units available (required ${qtyToDispense}).`,
+    });
+  }
+
+  // Prefer the batch already printed on the bill if it is valid and has stock, otherwise strictly FEFO
+  const billedItem = linkedBill.items.find(
+    (item) => item.itemType !== 'procedure' && (item.drugId === catalogDrug.id || item.name.startsWith(catalogDrug.name))
+  );
+  const preferredBatchIndex = billedItem?.batchNumber
+    ? validBatches.findIndex((b) => b.batchNumber === billedItem.batchNumber && b.quantity >= qtyToDispense)
+    : -1;
+  const orderedBatches =
+    preferredBatchIndex > 0
+      ? [validBatches[preferredBatchIndex], ...validBatches.filter((_, i) => i !== preferredBatchIndex)]
+      : validBatches;
+
+  let remaining = qtyToDispense;
+  const usedBatches: { batch: typeof clinicStore.batches[number]; taken: number }[] = [];
+  for (const batch of orderedBatches) {
+    if (remaining <= 0) break;
+    const taken = Math.min(batch.quantity, remaining);
+    batch.quantity -= taken;
+    if (batch.quantity <= 0) batch.status = 'depleted';
+    remaining -= taken;
+    usedBatches.push({ batch, taken });
+  }
+
+  const primaryBatch = usedBatches[0].batch;
+  const batchSummary = usedBatches.map((u) => u.batch.batchNumber).join(', ');
+  const timestamp = new Date().toISOString();
+
+  med.dispensed = true;
+  med.billed = true;
+  med.billInvoiceNo = linkedBill.invoiceNo;
+  med.qtyDispensed = qtyToDispense;
+  med.dispensedAt = timestamp;
+  med.dispensedBy = userName;
+  med.dispensedBatchNumber = batchSummary;
+  med.dispensedBatchExpiry = primaryBatch.expiryDate;
+
+  // Record actual batch deductions on the paid PHM bill for accurate return/refund stock restoration
+  linkedBill.stockDeductions = linkedBill.stockDeductions || [];
+  for (const used of usedBatches) {
+    linkedBill.stockDeductions.push({
+      drugId: catalogDrug.id,
+      drugName: catalogDrug.name,
+      batchId: used.batch.id,
+      batchNumber: used.batch.batchNumber,
+      qty: used.taken,
+    });
+  }
+  if (billedItem) {
+    billedItem.batchNumber = batchSummary;
+    billedItem.expiryDate = primaryBatch.expiryDate;
+  }
+
+  // Advance visit stage if all clinic medicines have now been dispensed
+  const allClinicMedsDispensed = visit.prescriptions.every((p) => p.isOutsideMedicine || p.dispensed);
+  if (allClinicMedsDispensed) {
+    const hasRemainingUnbilledProcs = visit.procedureOrders.some(
+      (p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN')
+    );
+    const hasRemainingUnbilledLabs = (visit.labOrders || []).some(
+      (lab) => lab.status === 'UNBILLED' || (!lab.billed && lab.status !== 'REPORTED')
+    );
+    const hasPendingNurseProcs = visit.procedureOrders.some((p) => p.status !== 'GIVEN' && !p.nurseGiven);
+
+    let nextStage: PatientStage = 'completed';
+    if (hasRemainingUnbilledLabs || hasRemainingUnbilledProcs) {
+      nextStage = 'procedure_billing_pending';
+    } else if (hasPendingNurseProcs) {
+      nextStage = 'nurse_check_pending';
+    }
+
+    if (visit.status !== nextStage) {
+      visit.status = nextStage;
+      if (nextStage === 'completed') {
+        visit.completedAt = timestamp;
+      }
+      visit.stageHistory.push({
+        stage: nextStage,
+        timestamp,
+        actorName: userName,
+        actorRole: 'Pharmacist',
+        notes:
+          nextStage === 'completed'
+            ? `All paid medicines dispensed (${linkedBill.invoiceNo}). Patient journey completed.`
+            : `All paid medicines dispensed (${linkedBill.invoiceNo}). Next stage: ${nextStage.replace(/_/g, ' ')}.`,
+      });
+    }
+  }
+
+  const patient = clinicStore.patients.find((p) => p.id === visit.patientId);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'DISPENSE_PHARMACY',
+    `Drug: ${med.drugName} (Batch ${batchSummary})`,
+    `Dispensed ${qtyToDispense} paid units (${linkedBill.invoiceNo}) from Batch ${batchSummary} (Expires ${primaryBatch.expiryDate}) to Token ${visit.tokenNumber} (${patient?.name}). Primary batch stock remaining: ${primaryBatch.quantity}.`,
+    patient?.mrn,
+    { batchNumber: primaryBatch.batchNumber, qtyBefore: primaryBatch.quantity + usedBatches[0].taken },
+    { batchNumber: batchSummary, qtyAfter: primaryBatch.quantity, invoiceNo: linkedBill.invoiceNo }
+  );
+
+  clinicStore.broadcastUpdate('PHARMACY_DISPENSED', { visitId, medicineIndex, visit, bill: linkedBill });
+  res.json({ success: true, visit, batchUsed: primaryBatch, bill: linkedBill });
+});
+
+app.post('/api/pharmacy/cancel', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { visitId } = req.body;
+  const visit = clinicStore.visits.find((v) => v.id === visitId);
+  if (!visit) return res.status(404).json({ error: 'Visit not found.' });
+  if (visit.pharmacyBillId) {
+    return res.status(400).json({ error: 'This pharmacy bill has already been generated and cannot be cancelled here.' });
+  }
+
+  const dispensedMeds = visit.prescriptions.filter((med) => med.dispensed && !med.isOutsideMedicine);
+  if (dispensedMeds.length === 0) {
+    return res.status(400).json({ error: 'There are no dispensed medicines to cancel.' });
+  }
+
+  let restoredQty = 0;
+  dispensedMeds.forEach((med) => {
+    const qty = med.qtyDispensed || med.qtyToDispense || 1;
+    const batch = clinicStore.batches.find((b) =>
+      b.batchNumber === med.dispensedBatchNumber &&
+      (b.drugId === med.drugId || b.drugName === med.drugName)
+    );
+    if (batch) {
+      batch.quantity += qty;
+      if (batch.quantity > 0 && batch.status === 'depleted') batch.status = 'active';
+      restoredQty += qty;
+    }
+
+    med.dispensed = false;
+    med.qtyDispensed = 0;
+    med.dispensedAt = undefined;
+    med.dispensedBy = undefined;
+    med.dispensedBatchNumber = undefined;
+    med.dispensedBatchExpiry = undefined;
+  });
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'CANCEL_PHARMACY_DISPENSE',
+    `Token: ${visit.tokenNumber}`,
+    `Cancelled unpaid pharmacy dispensing and returned ${restoredQty} units to stock.`,
+    clinicStore.patients.find((p) => p.id === visit.patientId)?.mrn,
+    { visitId },
+    { restoredQty }
+  );
+  clinicStore.broadcastUpdate('PHARMACY_DISPENSE_CANCELLED', { visitId });
+  res.json({ success: true, visit, restoredQty });
+});
+
+app.post('/api/pharmacy/bill', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (!['pharmacist', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Only Pharmacy counter staff or Admin can generate pharmacy bills.' });
+  }
+
+  const visitId = typeof req.body?.visitId === 'string' ? req.body.visitId.trim() : '';
+  const paymentMethod: PaymentMethod = ['cash', 'upi', 'card'].includes(req.body?.paymentMethod)
+    ? req.body.paymentMethod
+    : 'cash';
+  const upiRef = typeof req.body?.upiRef === 'string' ? req.body.upiRef.trim() : '';
+  const requestedProcedureIds: string[] = Array.isArray(req.body?.procedureIds)
+    ? Array.from(new Set(req.body.procedureIds.map((id: unknown) => String(id).trim()).filter(Boolean)))
+    : [];
+  const rawMedicineQuantities =
+    req.body?.medicineQuantities && typeof req.body.medicineQuantities === 'object'
+      ? (req.body.medicineQuantities as Record<string, unknown>)
+      : {};
+
+  if (!visitId) return res.status(400).json({ error: 'Visit ID is required.' });
+  if (paymentMethod === 'upi' && !upiRef) {
+    return res.status(400).json({ error: 'UPI Transaction Reference No. is required for UPI payments.' });
+  }
+
+  const visit = clinicStore.visits.find((v) => v.id === visitId);
+  const patient = clinicStore.patients.find((p) => p.id === visit?.patientId);
+  if (!visit || !patient) return res.status(404).json({ error: 'Visit or patient not found.' });
+
+  // Bill unbilled clinic medicines (not yet billed or dispensed) + selected unbilled OP procedures
+  const billableMedEntries = visit.prescriptions
+    .map((med, index) => ({ med, index }))
+    .filter(({ med }) => !med.isOutsideMedicine && !med.billed && !med.dispensed);
+
+  const unbilledProcedures = visit.procedureOrders.filter(
+    (p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN')
+  );
+
+  for (const procId of requestedProcedureIds) {
+    const order = visit.procedureOrders.find((p) => p.procedureId === procId);
+    if (!order) {
+      return res.status(400).json({ error: `Procedure order ${procId} was not found on this visit.` });
+    }
+    if (order.status !== 'UNBILLED' && (order.billed || order.status === 'GIVEN')) {
+      return res.status(409).json({
+        error: `Procedure "${order.name}" has already been billed${order.billInvoiceNo ? ` on ${order.billInvoiceNo}` : ''}.`,
+      });
+    }
+  }
+
+  const billableProcedures = requestedProcedureIds.length > 0
+    ? unbilledProcedures.filter((p) => requestedProcedureIds.includes(p.procedureId))
+    : [];
+
+  if (billableMedEntries.length === 0 && billableProcedures.length === 0) {
+    return res.status(400).json({
+      error: 'No unbilled clinic medicines or unbilled injections/procedures remain on this visit.',
+    });
+  }
+
+  // Preflight stock & expiry BEFORE issuing the bill (stock is deducted later upon physical dispensing)
+  const requestedDrugTotals = new Map<string, number>();
+  const resolvedMeds: {
+    med: PrescribedMedicine;
+    index: number;
+    drug: typeof clinicStore.drugs[number] | undefined;
+    qty: number;
+    previewBatchNumber: string;
+    previewExpiryDate: string;
+  }[] = [];
+
+  for (const { med, index } of billableMedEntries) {
+    const submittedQty = rawMedicineQuantities[String(index)];
+    const qty = submittedQty !== undefined ? Number(submittedQty) : (med.qtyToDispense || 1);
+    if (!Number.isInteger(qty) || qty <= 0) {
+      return res.status(400).json({ error: `Invalid billing quantity for ${med.drugName}.` });
+    }
+    const drug = clinicStore.drugs.find((d) => d.id === med.drugId || d.name === med.drugName);
+    if (!drug) {
+      return res.status(404).json({ error: `Drug "${med.drugName}" was not found in catalogue.` });
+    }
+
+    const validBatches = clinicStore.batches
+      .filter((b) => b.drugId === drug.id && !b.isWrittenOff && b.status !== 'written_off' && b.quantity > 0 && !clinicStore.isExpired(b.expiryDate))
+      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+    const totalAvailable = validBatches.reduce((sum, b) => sum + b.quantity, 0);
+    const totalRequested = (requestedDrugTotals.get(drug.id) || 0) + qty;
+    requestedDrugTotals.set(drug.id, totalRequested);
+
+    if (validBatches.length === 0 || totalAvailable < totalRequested) {
+      return res.status(400).json({
+        error: `OUT OF STOCK: "${drug.name}" has only ${totalAvailable} valid unexpired units available (requested ${totalRequested}).`,
+      });
+    }
+
+    const previewBatch = validBatches[0];
+    resolvedMeds.push({
+      med,
+      index,
+      drug,
+      qty,
+      previewBatchNumber: previewBatch.batchNumber,
+      previewExpiryDate: previewBatch.expiryDate,
+    });
+  }
+
+  const timestamp = new Date().toISOString();
+  const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('PHM', timestamp);
+  const doctor = clinicStore.doctors.find((d) => d.id === visit.doctorId);
+
+  // Stock deductions happen during physical dispense, not at billing time
+  const stockDeductions: { drugId: string; drugName: string; batchId?: string; batchNumber: string; qty: number }[] = [];
+  const medicineItems = resolvedMeds.map(({ med, drug, qty, previewBatchNumber, previewExpiryDate }) => {
+    const unitPrice = Number(med.unitPrice ?? drug?.unitPrice ?? 0);
+    const lineTotal = roundCurrency(qty * unitPrice);
+    const hsnCode = drug?.hsnCode || '30049099';
+    const gst = computeInclusiveGstBreakdown(lineTotal, drug?.gstRate ?? 5);
+
+    return {
+      itemType: 'medicine' as const,
+      drugId: drug?.id || med.drugId,
+      name: `${med.drugName}${med.strength ? ` (${med.strength})` : ''}`,
+      qty,
+      unitPrice,
+      total: lineTotal,
+      dose: med.dose || '',
+      duration: med.duration || '',
+      batchNumber: previewBatchNumber,
+      expiryDate: previewExpiryDate,
+      hsnCode,
+      gstRate: gst.gstRate,
+      isGstExempt: false,
+      taxableAmount: gst.taxableAmount,
+      cgstAmount: gst.cgstAmount,
+      sgstAmount: gst.sgstAmount,
+      gstAmount: gst.gstAmount,
+    };
+  });
+
+  const procedureItems = billableProcedures.map((proc) => {
+    const lineTotal = roundCurrency(proc.totalPrice);
+    return {
+      itemType: 'procedure' as const,
+      procedureId: proc.procedureId,
+      serviceCode: proc.procedureId,
+      name: `[Procedure] ${proc.name}`,
+      qty: proc.qty,
+      unitPrice: roundCurrency(proc.unitPrice),
+      total: lineTotal,
+      sacCode: '9993',
+      gstRate: 0,
+      isGstExempt: true,
+      taxableAmount: 0,
+      cgstAmount: 0,
+      sgstAmount: 0,
+      gstAmount: 0,
+    };
+  });
+
+  const items: BillItem[] = [...medicineItems, ...procedureItems];
+
+  const subtotal = roundCurrency(items.reduce((acc, i) => acc + i.total, 0));
+  const taxableAmount = roundCurrency(medicineItems.reduce((acc, i) => acc + (i.taxableAmount || 0), 0));
+  const exemptAmount = roundCurrency(procedureItems.reduce((acc, i) => acc + i.total, 0));
+  const cgstAmount = roundCurrency(medicineItems.reduce((acc, i) => acc + (i.cgstAmount || 0), 0));
+  const sgstAmount = roundCurrency(medicineItems.reduce((acc, i) => acc + (i.sgstAmount || 0), 0));
+  const totalGst = roundCurrency(cgstAmount + sgstAmount);
+
+  const activeShift = clinicStore.shifts.find(
+    (s) => s.department === 'pharmacy' && s.status === 'open'
+  ) || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[1] || clinicStore.shifts[0] || { shiftType: 'Shift A' as ShiftType };
+
+  const pharmacyBill: Bill = {
+    id: `bill-${Date.now()}`,
+    invoiceNo,
+    ...documentAllocation,
+    type: 'pharmacy',
+    visitId: visit.id,
+    patientId: patient.id,
+    patientName: patient.name,
+    patientMrn: patient.mrn,
+    patientAge: patient.age,
+    patientSex: patient.sex,
+    doctorId: visit.doctorId === 'walk-in' ? undefined : visit.doctorId,
+    doctorName: doctor?.name,
+    items,
+    subtotal,
+    taxableAmount,
+    exemptAmount,
+    cgstAmount,
+    sgstAmount,
+    isGstExempt: medicineItems.length === 0,
+    isRetailPharmacy: false,
+    tax: totalGst,
+    total: subtotal,
+    stockDeductions,
+    paymentMethod,
+    upiRef: upiRef || undefined,
+    cashierName: userName,
+    shift: activeShift.shiftType,
+    timestamp,
+    status: 'paid',
+  };
+
+  // Mark billed medicines (ready for physical dispensing now) and billed procedures
+  resolvedMeds.forEach(({ med, qty }) => {
+    med.billed = true;
+    med.billInvoiceNo = invoiceNo;
+    med.qtyToDispense = qty;
+  });
+
+  billableProcedures.forEach((proc) => {
+    proc.status = 'BILLED';
+    proc.billed = true;
+    proc.billInvoiceNo = invoiceNo;
+  });
+  if (!visit.procedureBillId && billableProcedures.length > 0) {
+    visit.procedureBillId = invoiceNo;
+  }
+
+  const hasRemainingUnbilledProcs = visit.procedureOrders.some(
+    (p) => p.status === 'UNBILLED' || (!p.billed && p.status !== 'GIVEN')
+  );
+  const hasRemainingUnbilledLabs = (visit.labOrders || []).some(
+    (lab) => lab.status === 'UNBILLED' || (!lab.billed && lab.status !== 'REPORTED')
+  );
+  const hasPendingNurseProcs = visit.procedureOrders.some((p) => p.status !== 'GIVEN' && !p.nurseGiven);
+  const hasRemainingClinicMeds = visit.prescriptions.some((p) => !p.isOutsideMedicine && !p.dispensed);
+
+  let nextStage: PatientStage = 'completed';
+  if (hasRemainingUnbilledLabs || hasRemainingUnbilledProcs) {
+    nextStage = 'procedure_billing_pending';
+  } else if (hasPendingNurseProcs) {
+    nextStage = 'nurse_check_pending';
+  } else if (hasRemainingClinicMeds) {
+    nextStage = 'waiting_pharmacy';
+  }
+
+  visit.status = nextStage;
+  if (nextStage === 'completed') {
+    visit.completedAt = timestamp;
+  }
+  visit.pharmacyBillId = invoiceNo;
+  visit.stageHistory.push({
+    stage: nextStage,
+    timestamp,
+    actorName: userName,
+    actorRole: 'Pharmacist',
+    notes: `Pharmacy bill ${invoiceNo} paid (₹${subtotal}${totalGst > 0 ? `, incl. ₹${totalGst.toFixed(2)} GST` : ''}${exemptAmount > 0 ? `, incl. ₹${exemptAmount.toFixed(2)} 0% GST-exempt procedures` : ''} via ${paymentMethod.toUpperCase()}). ${hasRemainingClinicMeds ? 'Ready for medicine dispensing.' : nextStage === 'nurse_check_pending' ? 'Sent to Nurse for injection/procedure administration.' : nextStage === 'completed' ? 'Patient journey completed.' : `Next stage: ${nextStage.replace(/_/g, ' ')}.`}`,
+  });
+
+  clinicStore.finalizeInvoiceDocument(pharmacyBill);
+  clinicStore.bills.unshift(pharmacyBill);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'BILL_PHARMACY',
+    `Invoice: ${invoiceNo}`,
+    `Pharmacy invoice ${invoiceNo} generated for ₹${subtotal} (5% Taxable ₹${taxableAmount.toFixed(2)}, GST ₹${totalGst.toFixed(2)}, 0% Exempt Procedures ₹${exemptAmount.toFixed(2)}) via ${paymentMethod.toUpperCase()} for token ${visit.tokenNumber} (${patient.name}). Items: ${items.map((i) => i.batchNumber ? `${i.name} [${i.batchNumber}]` : `${i.name} [SAC 9993]`).join(', ')}`,
+    patient.mrn,
+    null,
+    { invoiceNo, total: subtotal, taxableAmount, exemptAmount, cgstAmount, sgstAmount, tax: totalGst, procedureIds: billableProcedures.map((p) => p.procedureId) }
+  );
+
+  clinicStore.broadcastUpdate('PHARMACY_BILLED', { bill: pharmacyBill, visit });
+  res.status(201).json({ bill: pharmacyBill, visit });
+});
+
+// ----------------------------------------------------
+// RETAIL PHARMACY: OUTSIDE CUSTOMER BILLING
+// ----------------------------------------------------
+app.post('/api/pharmacy/bill-retail', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { patientId, name, age, sex, phone, items, paymentMethod, upiRef } = req.body;
+  if (!Array.isArray(items) || items.length === 0) return res.status(400).json({ error: 'Add at least one medicine.' });
+
+  if (paymentMethod === 'upi' && !String(upiRef || '').trim()) {
+    return res.status(400).json({ error: 'UPI transaction reference is required.' });
+  }
+
+  const timestamp = new Date().toISOString();
+  const today = timestamp.slice(0, 10);
+  const requestedTotals = new Map<string, number>();
+  const validatedRequests: { drug: typeof clinicStore.drugs[number]; qty: number; dosage: string; days: number }[] = [];
+
+  // Preflight every item and all stock before creating the patient or changing inventory.
+  for (const requested of items) {
+    const qty = Number(requested.qty);
+    const drug = clinicStore.drugs.find((d) => d.id === requested.drugId);
+    if (!drug || !Number.isInteger(qty) || qty <= 0) return res.status(400).json({ error: 'Invalid medicine or quantity.' });
+    const dosage = String(requested.dosage || '').trim();
+    if (!/^\d+-\d+-\d+$/.test(dosage)) return res.status(400).json({ error: `Dosage for ${drug.name} must be in 0-0-0 format.` });
+    requestedTotals.set(drug.id, (requestedTotals.get(drug.id) || 0) + qty);
+    const days = Math.max(1, Number(requested.days) || 1);
+    validatedRequests.push({ drug, qty, dosage, days });
+  }
+
+  const preparedBatches = new Map<string, typeof clinicStore.batches>();
+  for (const [drugId, qty] of requestedTotals.entries()) {
+    const drug = clinicStore.drugs.find((d) => d.id === drugId);
+    const batches = clinicStore.batches
+      .filter((b) => b.drugId === drugId && b.status !== 'written_off' && !b.isWrittenOff && b.quantity > 0 && b.expiryDate >= today)
+      .sort((a, b) => a.expiryDate.localeCompare(b.expiryDate));
+    const available = batches.reduce((sum, b) => sum + b.quantity, 0);
+    if (available < qty) return res.status(400).json({ error: `Insufficient stock for ${drug?.name || 'medicine'}. Available: ${available}, requested: ${qty}.` });
+    preparedBatches.set(drugId, batches);
+  }
+
+  let patient = patientId ? clinicStore.patients.find((p) => p.id === patientId) : undefined;
+  if (!patient) {
+    if (!phone?.trim()) return res.status(400).json({ error: 'Outside customer mobile number is required.' });
+    patient = {
+      id: `pat-retail-${Date.now()}`,
+      mrn: `PJ-${String(clinicStore.patients.length + 1).padStart(6, '0')}`,
+      name: name?.trim() || 'Walk-in Customer', age: Number(age) || 0, sex: sex || 'Male',
+      phone: phone.trim().startsWith('+91') ? phone.trim() : `+91 ${phone.trim()}`,
+      allergies: [], pastHistory: '', registeredAt: new Date().toISOString(),
+    };
+    clinicStore.patients.unshift(patient);
+  }
+
+  const billItems: Bill['items'] = [];
+  const stockDeductions: { drugId: string; drugName: string; batchId: string; batchNumber: string; qty: number }[] = [];
+  // Payment has succeeded when this endpoint is reached; now apply FEFO stock deductions per line item
+  // and emit one clean BillItem per batch deduction so every line has exact Batch No + Expiry Date, HSN, and GST.
+  for (const reqItem of validatedRequests) {
+    const { drug, qty, dosage, days } = reqItem;
+    let remaining = qty;
+    for (const batch of preparedBatches.get(drug.id) || []) {
+      if (remaining <= 0) break;
+      if (batch.quantity <= 0) continue;
+      const taken = Math.min(batch.quantity, remaining);
+      batch.quantity -= taken;
+      remaining -= taken;
+      stockDeductions.push({ drugId: drug.id, drugName: drug.name, batchId: batch.id, batchNumber: batch.batchNumber, qty: taken });
+
+      const unitPrice = Number(drug.unitPrice || 0);
+      const lineTotal = roundCurrency(taken * unitPrice);
+      const gst = computeInclusiveGstBreakdown(lineTotal, drug.gstRate ?? 5);
+      billItems.push({
+        drugId: drug.id,
+        name: `${drug.name}${drug.strength ? ` (${drug.strength})` : ''}`,
+        qty: taken,
+        unitPrice,
+        total: lineTotal,
+        dose: dosage,
+        duration: `${days} day${days === 1 ? '' : 's'}`,
+        batchNumber: batch.batchNumber,
+        expiryDate: batch.expiryDate,
+        hsnCode: drug.hsnCode || '30049099',
+        gstRate: gst.gstRate,
+        taxableAmount: gst.taxableAmount,
+        cgstAmount: gst.cgstAmount,
+        sgstAmount: gst.sgstAmount,
+        gstAmount: gst.gstAmount,
+      });
+    }
+  }
+
+  const subtotal = roundCurrency(billItems.reduce((sum, item) => sum + item.total, 0));
+  const taxableAmount = roundCurrency(billItems.reduce((sum, item) => sum + (item.taxableAmount || 0), 0));
+  const cgstAmount = roundCurrency(billItems.reduce((sum, item) => sum + (item.cgstAmount || 0), 0));
+  const sgstAmount = roundCurrency(billItems.reduce((sum, item) => sum + (item.sgstAmount || 0), 0));
+  const totalGst = roundCurrency(cgstAmount + sgstAmount);
+  const { invoiceNo, ...documentAllocation } = clinicStore.allocateInvoiceNumber('RPM', timestamp);
+  const activeShift = clinicStore.shifts.find((s) => s.department === 'pharmacy' && s.status === 'open') || clinicStore.shifts.find((s) => s.department === 'pharmacy') || clinicStore.shifts[0];
+  const bill: Bill = {
+    id: `bill-${Date.now()}`, invoiceNo, ...documentAllocation, type: 'pharmacy', visitId: `retail-vis-${Date.now()}`,
+    patientId: patient.id, patientName: patient.name, patientMrn: patient.mrn, patientAge: patient.age, patientSex: patient.sex,
+    items: billItems, subtotal, taxableAmount, cgstAmount, sgstAmount, isGstExempt: false, isRetailPharmacy: true, tax: totalGst, total: subtotal,
+    paymentMethod: paymentMethod || 'cash', upiRef: upiRef || undefined,
+    cashierName: userName, shift: activeShift?.shiftType || 'Shift A', timestamp, status: 'paid', stockDeductions,
+  };
+  clinicStore.finalizeInvoiceDocument(bill);
+  clinicStore.bills.unshift(bill);
+  clinicStore.addAuditLog(role, userName, 'BILL_RETAIL_PHARMACY', `Invoice: ${invoiceNo}`, `Retail pharmacy invoice ${invoiceNo} for ${patient.name} (${patient.mrn}) total ₹${subtotal} (Taxable ₹${taxableAmount.toFixed(2)}, GST ₹${totalGst.toFixed(2)}). FEFO deductions: ${stockDeductions.map((d) => `${d.drugName} ${d.batchNumber} x${d.qty}`).join(', ')}`, patient.mrn, null, { invoiceNo, total: subtotal, taxableAmount, cgstAmount, sgstAmount, tax: totalGst, stockDeductions });
+  clinicStore.broadcastUpdate('RETAIL_PHARMACY_BILLED', { bill });
+  res.status(201).json({ bill });
+});
+
+app.post('/api/pharmacy/return-items', (req: Request, res: Response) => {
+  req.body = { ...req.body, fullRefund: req.body.fullRefund === true || (req.body.amount !== undefined && Number(req.body.amount) === Number(clinicStore.bills.find((b) => b.id === req.body.billId)?.total)) };
+  createRefundRequest(req, res);
+});
+
+const approveRefund = (req: Request, res: Response) => {
+  const { role, userName, userId } = getUserContext(req);
+  const { id, billId } = req.params;
+  const bill = clinicStore.bills.find((b) => b.id === (billId || req.body?.billId));
+  const refund = bill?.refunds?.find((r) => r.id === id);
+  if (!bill || !refund) return res.status(404).json({ error: 'Refund not found.' });
+  if (!['accounts', 'admin'].includes(role)) return res.status(403).json({ error: 'Refund approval requires an authenticated Accounts or Admin approver.' });
+  if (refund.status !== 'pending') return res.status(409).json({ error: `Refund is already ${refund.status}.` });
+
+  const creatorId = refund.createdByUserId;
+  if (creatorId === userId) return res.status(403).json({ error: 'Segregation of duties violation: the refund creator cannot approve it.' });
+
+  let restored: { drugName: string; batchNumber: string; qty: number }[] = [];
+  if (bill.type === 'pharmacy') {
+    const addedStock: { batch: any; qty: number }[] = [];
+    const allocatedThisRefund = new Map<string, number>();
+    const refundedProcedures: string[] = [];
+    const linkedVisit = !bill.isRetailPharmacy
+      ? clinicStore.visits.find((v) => v.id === bill.visitId)
+      : undefined;
+    const refundedMedsToAdjust: { med: PrescribedMedicine; returnedQty: number; itemTotalQty: number; newReturnedTotal: number }[] = [];
+
+    for (const returned of refund.items) {
+      const item = bill.items[returned.itemIndex];
+      if (!item) return res.status(400).json({ error: 'A refunded item no longer exists on the invoice.' });
+      const isProcedureItem =
+        item.itemType === 'procedure' ||
+        Boolean(item.procedureId) ||
+        item.name.startsWith('[Procedure] ');
+      if (isProcedureItem) {
+        const procKey = item.procedureId || item.name.replace(/^\[Procedure\]\s*/, '').trim();
+        if (procKey) refundedProcedures.push(procKey);
+        continue;
+      }
+
+      // If this is an OP pharmacy bill and the medicine was billed but NOT YET dispensed, no stock was deducted
+      const matchingVisitMed = linkedVisit?.prescriptions.find(
+        (m) =>
+          !m.isOutsideMedicine &&
+          (m.billInvoiceNo === bill.invoiceNo || linkedVisit.pharmacyBillId === bill.invoiceNo) &&
+          ((item.drugId && m.drugId === item.drugId) || item.name.startsWith(m.drugName))
+      );
+      if (matchingVisitMed && !matchingVisitMed.dispensed) {
+        refundedMedsToAdjust.push({
+          med: matchingVisitMed,
+          returnedQty: returned.qty,
+          itemTotalQty: Number(item.qty || 0),
+          newReturnedTotal: Number(item.returnedQty || 0) + returned.qty,
+        });
+        continue;
+      }
+
+      let remaining = returned.qty;
+      let deductions = (bill.stockDeductions || []).filter((d) =>
+        d.qty > 0 &&
+        (item.batchNumber ? d.batchNumber === item.batchNumber && (!item.drugId || d.drugId === item.drugId) : d.drugId === item.drugId)
+      );
+      if (deductions.length === 0 && item.batchNumber) {
+        const directBatch = clinicStore.batches.find((batch) => batch.batchNumber === item.batchNumber && (!item.drugId || batch.drugId === item.drugId));
+        if (directBatch) deductions = [{ drugId: directBatch.drugId, drugName: item.name, batchId: directBatch.id, batchNumber: directBatch.batchNumber, qty: Number(item.qty || 0) }];
+      }
+      if (deductions.length === 0) {
+        const legacyBatch = clinicStore.batches.find((batch) => item.name.includes(batch.batchNumber));
+        const legacyDrug = legacyBatch
+          ? clinicStore.drugs.find((drug) => drug.id === legacyBatch.drugId)
+          : undefined;
+        if (legacyBatch) deductions = [{ drugId: legacyBatch.drugId, drugName: legacyDrug?.name || item.name, batchId: legacyBatch.id, batchNumber: legacyBatch.batchNumber, qty: Number(item.qty || 0) }];
+      }
+      for (const deduction of deductions) {
+        if (remaining <= 0) break;
+        const allocationKey = `${item.drugId}:${deduction.batchId || deduction.batchNumber}`;
+        const alreadyAllocatedToBatch = allocatedThisRefund.get(allocationKey) || 0;
+        const available = Math.max(0, deduction.qty - alreadyAllocatedToBatch);
+        const quantity = Math.min(available, remaining);
+        if (quantity <= 0) continue;
+        const batch = clinicStore.batches.find((b) => b.id === deduction.batchId || b.batchNumber === deduction.batchNumber);
+        if (!batch) return res.status(409).json({ error: `Original batch ${deduction.batchNumber} was not found.` });
+        addedStock.push({ batch, qty: quantity });
+        restored.push({ drugName: item.name, batchNumber: deduction.batchNumber, qty: quantity });
+        remaining -= quantity;
+        allocatedThisRefund.set(allocationKey, alreadyAllocatedToBatch + quantity);
+      }
+      if (remaining > 0) return res.status(409).json({ error: `Unable to restore the original batch allocation for ${item.name}.` });
+    }
+    for (const change of addedStock) {
+      change.batch.quantity += change.qty;
+      if (change.batch.status === 'depleted') change.batch.status = 'active';
+    }
+    for (const returned of refund.items) {
+      const item = bill.items[returned.itemIndex];
+      item.returnedQty = (item.returnedQty || 0) + returned.qty;
+    }
+    if (linkedVisit && refundedMedsToAdjust.length > 0) {
+      refundedMedsToAdjust.forEach(({ med, itemTotalQty, newReturnedTotal }) => {
+        const remainingPaidQty = Math.max(0, itemTotalQty - newReturnedTotal);
+        if (remainingPaidQty <= 0) {
+          med.billed = false;
+          med.billInvoiceNo = undefined;
+        } else {
+          med.qtyToDispense = remainingPaidQty;
+        }
+      });
+      if (linkedVisit.pharmacyBillId === bill.invoiceNo && !linkedVisit.prescriptions.some((m) => m.billInvoiceNo === bill.invoiceNo)) {
+        linkedVisit.pharmacyBillId = undefined;
+      }
+    }
+    if (refundedProcedures.length > 0 && linkedVisit) {
+      linkedVisit.procedureOrders.forEach((proc) => {
+        if (
+          !proc.nurseGiven &&
+          proc.billInvoiceNo === bill.invoiceNo &&
+          (refundedProcedures.includes(proc.procedureId) || refundedProcedures.includes(proc.name))
+        ) {
+          proc.status = 'UNBILLED';
+          proc.billed = false;
+          proc.billInvoiceNo = undefined;
+        }
+      });
+    }
+  }
+
+  const timestamp = new Date().toISOString();
+  refund.status = 'completed';
+  refund.approvedByUserId = userId;
+  refund.approvedByName = userName;
+  refund.approvedAt = timestamp;
+  bill.returnedAt = timestamp;
+  bill.returnedAmount = (bill.returnedAmount || 0) + refund.amount;
+  const remainingRefundable = Math.max(0, (bill.amountPaid ?? bill.total) - (bill.returnedAmount || 0));
+  bill.status = remainingRefundable <= 0.004 ? 'refunded' : 'partially_refunded';
+
+  clinicStore.rebuildLedgers();
+  clinicStore.addAuditLog(role, userName, 'REFUND_APPROVED', `Invoice: ${bill.invoiceNo}`,
+    `Refund ${refund.refundNo} for ₹${refund.amount.toFixed(2)} approved. Method: ${refund.method}. Created by ${refund.createdByName}; approved by authenticated user ${userName} (${userId}, ${role}). Reason: "${refund.reason}". Items: ${refund.items.map((i) => `${bill.items[i.itemIndex]?.name || i.itemIndex} x${i.qty}`).join(', ') || 'amount refund'}. Restored stock: ${restored.map((r) => `${r.drugName} ${r.batchNumber} x${r.qty}`).join(', ') || 'none'}.`,
+    bill.patientMrn, null, { invoiceNo: bill.invoiceNo, refundId: refund.id, refundAmount: refund.amount, refundMethod: refund.method, reason: refund.reason, refundedItems: refund.items, restoredStock: restored });
+  clinicStore.broadcastUpdate('REFUND_APPROVED', { bill });
+  res.json({ success: true, bill, refund, restoredStock: restored });
+};
+
+const createRefundRequest = (req: Request, res: Response) => {
+  const { role, userName, userId } = getUserContext(req);
+  const billId = req.body.billId || req.params.id;
+  const bill = clinicStore.bills.find((b) => b.id === billId);
+  if (!bill || !['paid', 'partially_paid', 'partially_refunded'].includes(bill.status)) return res.status(404).json({ error: 'Paid invoice not found.' });
+  if (!String(req.body.reason || '').trim()) return res.status(400).json({ error: 'Refund reason is required.' });
+  const idempotencyKey = typeof req.body.idempotencyKey === 'string' ? req.body.idempotencyKey.trim() : '';
+  if (idempotencyKey && bill.refunds?.some((r) => r.idempotencyKey === idempotencyKey)) return res.status(409).json({ error: 'A refund with this idempotency key has already been requested.' });
+
+  const paid = bill.amountPaid ?? bill.total;
+  const alreadyRefunded = bill.returnedAmount || 0;
+  const refundable = Math.max(0, paid - alreadyRefunded);
+  const method = ['cash', 'upi', 'card'].includes(req.body.refundMethod) ? req.body.refundMethod : bill.paymentMethod;
+  let requestedItems = Array.isArray(req.body.items) ? req.body.items : [];
+  if (bill.type === 'pharmacy' && requestedItems.length === 0 && req.body.fullRefund === true) {
+    requestedItems = bill.items.map((item, itemIndex) => ({ itemIndex, qty: Math.max(0, Number(item.qty || 0) - Number(item.returnedQty || 0)) })).filter((item) => item.qty > 0);
+  }
+  const refunds = new Map<number, number>();
+  let itemAmount = 0;
+  if (requestedItems.length) {
+    for (const requested of requestedItems) {
+      const itemIndex = Number(requested.itemIndex);
+      const qty = Number(requested.qty);
+      const item = bill.items[itemIndex];
+      if (!item || !Number.isInteger(qty) || qty <= 0) return res.status(400).json({ error: 'Invalid refund item or quantity.' });
+      const current = refunds.get(itemIndex) || 0;
+      if ((item.returnedQty || 0) + current + qty > item.qty) return res.status(400).json({ error: `Cannot refund more than purchased quantity for ${item.name}.` });
+      refunds.set(itemIndex, current + qty);
+      itemAmount += qty * Number(item.unitPrice || 0);
+    }
+  }
+
+  let amount = requestedItems.length ? itemAmount : Number(req.body.amount);
+  if (!requestedItems.length && (!Number.isFinite(amount) || amount <= 0)) return res.status(400).json({ error: 'A positive refund amount or refund items are required.' });
+  if (amount <= 0 || amount > refundable + 0.004) return res.status(400).json({ error: `Refund amount exceeds refundable balance of ₹${refundable.toFixed(2)}.` });
+  const full = Math.abs(amount - paid) <= 0.004 || req.body.fullRefund === true;
+  const timestamp = new Date().toISOString();
+  const refundId = `refund-${Date.now()}-${bill.id}`;
+  const refund: any = {
+    id: refundId, refundNo: `RFD-${bill.invoiceNo}-${(bill.refunds?.length || 0) + 1}`,
+    type: full ? 'full' : 'partial', items: [...refunds.entries()].map(([itemIndex, qty]) => ({ itemIndex, qty, amount: qty * Number(bill.items[itemIndex].unitPrice || 0) })),
+    amount, reason: String(req.body.reason).trim(), method, status: 'pending', idempotencyKey: idempotencyKey || undefined,
+    createdByUserId: userId, createdByName: userName, createdAt: timestamp,
+  };
+  bill.refunds = [...(bill.refunds || []), refund];
+  clinicStore.addAuditLog(role, userName, 'REFUND_REQUESTED', `Invoice: ${bill.invoiceNo}`, `Requested ${refund.type} refund ${refund.refundNo} of ₹${amount.toFixed(2)}. Method: ${method}. Reason: "${refund.reason}".`, bill.patientMrn, null, { invoiceNo: bill.invoiceNo, refundId, refundAmount: amount, refundMethod: method, reason: refund.reason });
+  clinicStore.broadcastUpdate('REFUND_REQUESTED', { bill, refund });
+  res.status(202).json({ success: true, bill, refund, requiresApproval: true });
+};
+
+app.post('/api/bills/:id/refund', createRefundRequest);
+app.post('/api/bills/:billId/refunds/:id/approve', approveRefund);
+
+// ----------------------------------------------------
+// 8. DRUG CATALOGUE: STOCK-IN & WRITE-OFF
+// ----------------------------------------------------
+app.post('/api/pharmacy/stock-in', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { drugId, batchNumber, expiryDate, quantity, purchasePrice, supplier, dateReceived } = req.body;
+
+  if (!drugId || !batchNumber || !expiryDate || !quantity) {
+    return res.status(400).json({ error: 'Drug, batch number, expiry date, and quantity are required.' });
+  }
+
+  // STAGE 6 EXPIRY VALIDATION:
+  // Reject expiry in past or within 30 days of today with clear message
+  const exp = new Date(expiryDate).getTime();
+  const curr = new Date(CURRENT_DATE).getTime();
+  const diffDays = (exp - curr) / (1000 * 60 * 60 * 24);
+
+  if (diffDays <= 0) {
+    return res.status(400).json({
+      error: `INVALID EXPIRY DATE: ${expiryDate} is already in the past! New stock must be unexpired.`,
+    });
+  }
+
+  if (diffDays < 30) {
+    return res.status(400).json({
+      error: `ONE-MONTH RULE VIOLATION: Expiry date ${expiryDate} is within 30 days (${Math.round(diffDays)} days remaining). Clinic policy requires incoming stock to have at least 1 month remaining shelf life.`,
+    });
+  }
+
+  const drug = clinicStore.drugs.find((d) => d.id === drugId);
+
+  const newBatch: DrugBatch = {
+    id: `b-${Date.now()}`,
+    drugId,
+    batchNumber: batchNumber.trim().toUpperCase(),
+    expiryDate,
+    quantity: Number(quantity),
+    purchasePrice: Number(purchasePrice) || 0,
+    supplier: supplier || 'Standard Distributor',
+    dateReceived: dateReceived || CURRENT_DATE,
+  };
+
+  clinicStore.batches.unshift(newBatch);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'STOCK_IN',
+    `Drug: ${drug?.name} (Batch ${newBatch.batchNumber})`,
+    `Stock-in received: ${newBatch.quantity} units of ${drug?.name} under Batch ${newBatch.batchNumber} (Exp: ${newBatch.expiryDate}) from ${newBatch.supplier}. Purchase Rate: ₹${newBatch.purchasePrice}.`,
+    undefined,
+    null,
+    newBatch
+  );
+
+  clinicStore.broadcastUpdate('STOCK_IN', { batch: newBatch });
+  res.status(201).json(newBatch);
+});
+
+app.post('/api/pharmacy/write-off', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { batchId, reason } = req.body;
+
+  const batch = clinicStore.batches.find((b) => b.id === batchId);
+  if (!batch) return res.status(404).json({ error: 'Batch not found.' });
+
+  if (!reason || !reason.trim()) {
+    return res.status(400).json({ error: 'Write-off reason is required.' });
+  }
+
+  const drug = clinicStore.drugs.find((d) => d.id === batch.drugId);
+  const writeOffQty = batch.quantity;
+  const writeOffValue = writeOffQty * (batch.purchasePrice || 0);
+
+  batch.isWrittenOff = true;
+  batch.writeOffReason = reason.trim();
+  batch.writeOffDate = new Date().toISOString();
+  batch.writeOffQuantity = writeOffQty;
+  batch.writeOffValue = writeOffValue;
+  batch.quantity = 0; // zero out remaining active units
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'WRITE_OFF_EXPIRED_STOCK',
+    `Batch: ${batch.batchNumber} (${drug?.name})`,
+    `Stock write-off executed: ${writeOffQty} units of ${drug?.name} (Batch ${batch.batchNumber}, Expired: ${batch.expiryDate}). Loss Value: ₹${writeOffValue}. Reason: "${reason.trim()}".`,
+    undefined,
+    { quantity: writeOffQty },
+    { quantity: 0, isWrittenOff: true, reason }
+  );
+
+  clinicStore.broadcastUpdate('STOCK_WRITTEN_OFF', { batchId });
+  res.json({ success: true, batch });
+});
+
+// ----------------------------------------------------
+// 9. CLINICAL TEMPLATES (PER-DOCTOR CRUD)
+// ----------------------------------------------------
+app.post('/api/templates', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { doctorId, name, chiefComplaint, history, examination, diagnosis, plan, suggestedMeds, suggestedProcedures } = req.body;
+
+  if (!doctorId || !name || !diagnosis) {
+    return res.status(400).json({ error: 'Doctor, template name, and diagnosis are required.' });
+  }
+
+  const newTemplate: ClinicalTemplate = {
+    id: `tpl-${Date.now()}`,
+    doctorId,
+    name: name.trim(),
+    chiefComplaint: chiefComplaint || '',
+    history: history || '',
+    examination: examination || '',
+    diagnosis: diagnosis.trim(),
+    plan: plan || '',
+    suggestedMeds: suggestedMeds || [],
+    suggestedProcedures: suggestedProcedures || [],
+  };
+
+  clinicStore.templates.push(newTemplate);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'CREATE_TEMPLATE',
+    `Template: ${newTemplate.name}`,
+    `Doctor created clinical template "${newTemplate.name}" for diagnosis: ${newTemplate.diagnosis}.`,
+    undefined,
+    null,
+    newTemplate
+  );
+
+  clinicStore.broadcastUpdate('TEMPLATE_CREATED', { template: newTemplate });
+  res.status(201).json(newTemplate);
+});
+
+app.put('/api/templates/:id', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { id } = req.params;
+
+  const tpl = clinicStore.templates.find((t) => t.id === id);
+  if (!tpl) return res.status(404).json({ error: 'Template not found.' });
+
+  const oldValues = { ...tpl };
+  Object.assign(tpl, req.body);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'UPDATE_TEMPLATE',
+    `Template: ${tpl.name}`,
+    `Updated clinical template "${tpl.name}".`,
+    undefined,
+    oldValues,
+    tpl
+  );
+
+  clinicStore.broadcastUpdate('TEMPLATE_UPDATED', { template: tpl });
+  res.json(tpl);
+});
+
+app.delete('/api/templates/:id', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { id } = req.params;
+
+  const idx = clinicStore.templates.findIndex((t) => t.id === id);
+  if (idx === -1) return res.status(404).json({ error: 'Template not found.' });
+
+  const deleted = clinicStore.templates.splice(idx, 1)[0];
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'DELETE_TEMPLATE',
+    `Template: ${deleted.name}`,
+    `Deleted clinical template "${deleted.name}". Past consultations saved from this template remain unchanged.`,
+    undefined,
+    deleted,
+    null
+  );
+
+  clinicStore.broadcastUpdate('TEMPLATE_DELETED', { templateId: id });
+  res.json({ success: true, deleted });
+});
+
+// ----------------------------------------------------
+// 10. CASHIER SHIFTS & CLOSING
+// ----------------------------------------------------
+app.post('/api/shifts/open', (req: Request, res: Response) => {
+  const { role, userName, userId } = getUserContext(req);
+  const { department, shiftType, cashierName, openingCash } = req.body;
+  if (!['receptionist', 'pharmacist', 'accounts', 'admin'].includes(role)) return res.status(403).json({ error: 'Only counter staff or Accounts can open a shift.' });
+  if (!['reception', 'pharmacy'].includes(department)) return res.status(400).json({ error: 'Invalid shift department.' });
+  if (Number(openingCash) < 0) return res.status(400).json({ error: 'Opening cash cannot be negative.' });
+  const existingOpenShift = clinicStore.shifts.find((shift) => shift.department === department && shift.status === 'open');
+  if (existingOpenShift) return res.status(409).json({ error: `${department === 'pharmacy' ? 'Pharmacy' : 'Reception'} already has an open shift. Close it before opening another.` });
+
+  const newShift: ShiftRecord = {
+    id: `shift-${department}-${Date.now()}`,
+    department,
+    shiftType,
+    cashierName: cashierName || userName,
+    status: 'open',
+    openedAt: new Date().toISOString(),
+    openingCash: Number(openingCash) || 0,
+    openedByUserId: userId,
+  };
+
+  clinicStore.shifts.unshift(newShift);
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'OPEN_SHIFT',
+    `Shift: ${department.toUpperCase()} - ${shiftType}`,
+    `${newShift.cashierName} opened ${shiftType} register in ${department} with ₹${newShift.openingCash} opening float.`,
+    undefined,
+    null,
+    newShift
+  );
+
+  clinicStore.broadcastUpdate('SHIFT_OPENED', { shift: newShift });
+  res.status(201).json(newShift);
+});
+
+app.post('/api/shifts/:id/close', (req: Request, res: Response) => {
+  const { role, userName, userId } = getUserContext(req);
+  const { id } = req.params;
+  const { actualCashCounted, handedOverTo, handoverNotes } = req.body;
+
+  const shift = clinicStore.shifts.find((s) => s.id === id);
+  if (!shift) return res.status(404).json({ error: 'Shift not found.' });
+  if (shift.status !== 'open') return res.status(409).json({ error: 'Shift is already closed.' });
+  if (!['accounts', 'admin'].includes(role)) return res.status(403).json({ error: 'Only Accounts or Admin can close and tally a shift.' });
+  if (!String(handedOverTo || '').trim()) return res.status(400).json({ error: 'Handover recipient is required.' });
+  const actual = Number(actualCashCounted);
+  if (!Number.isFinite(actual) || actual < 0) return res.status(400).json({ error: 'Enter a valid physical cash count.' });
+
+  const timestamp = new Date().toISOString();
+
+  const openedAtMs = new Date(shift.openedAt).getTime();
+  const closingAtMs = new Date(timestamp).getTime();
+  const isInShiftWindow = (dateValue?: string) => {
+    if (!dateValue) return false;
+    const time = new Date(dateValue).getTime();
+    return time >= openedAtMs && time <= closingAtMs;
+  };
+  const shiftBills = clinicStore.bills.filter((b) => {
+    const isDept = shift.department === 'pharmacy' ? b.type === 'pharmacy' : b.type !== 'pharmacy';
+    return isDept && b.shift === shift.shiftType && isInShiftWindow(b.timestamp) && ['paid', 'partially_paid', 'partially_refunded', 'refunded'].includes(b.status);
+  });
+
+  const shiftVoids = clinicStore.bills.filter((b) => {
+    const isDept = shift.department === 'pharmacy' ? b.type === 'pharmacy' : b.type !== 'pharmacy';
+    return isDept && b.shift === shift.shiftType && isInShiftWindow(b.voidTimestamp || b.timestamp) && ['voided', 'cancelled'].includes(b.status);
+  });
+
+  const calculatedCash = shiftBills
+    .filter((b) => b.paymentMethod === 'cash')
+    .reduce((sum, b) => sum + b.total, 0);
+
+  const calculatedUpi = shiftBills
+    .filter((b) => b.paymentMethod === 'upi')
+    .reduce((sum, b) => sum + b.total, 0);
+
+  const calculatedCard = shiftBills
+    .filter((b) => b.paymentMethod === 'card')
+    .reduce((sum, b) => sum + b.total, 0);
+
+  const cashRefunds = shiftBills.reduce((sum, bill) => sum + (bill.refunds || []).filter((refund) => refund.status === 'completed' && refund.method === 'cash' && isInShiftWindow(refund.approvedAt)).reduce((refundSum, refund) => refundSum + refund.amount, 0), 0);
+  const expectedInDrawer = Math.max(0, shift.openingCash + calculatedCash - cashRefunds);
+  const difference = actual - expectedInDrawer;
+
+  shift.status = 'closed';
+  shift.closedAt = timestamp;
+  shift.closingActualCash = actual;
+  shift.calculatedCash = calculatedCash;
+  shift.calculatedUpi = calculatedUpi;
+  shift.calculatedCard = calculatedCard;
+  shift.totalBillsCount = shiftBills.length;
+  shift.refundsCount = shiftVoids.length;
+  shift.refundsTotal = shiftVoids.reduce((sum, b) => sum + b.total, 0) + cashRefunds;
+  shift.difference = difference;
+  shift.handedOverTo = String(handedOverTo).trim();
+  shift.handoverNotes = String(handoverNotes || '').trim() || undefined;
+  shift.handedOverAt = timestamp;
+  shift.closedByUserId = userId;
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'CLOSE_SHIFT',
+    `Shift: ${shift.department.toUpperCase()} - ${shift.shiftType}`,
+    `Closed shift. Expected cash: ₹${expectedInDrawer} (Opening: ₹${shift.openingCash} + Cash sales: ₹${calculatedCash}). Actual physical count: ₹${actual}. Discrepancy: ₹${difference >= 0 ? '+' : ''}${difference}.`,
+    undefined,
+    { status: 'open' },
+    shift
+  );
+
+  clinicStore.broadcastUpdate('SHIFT_CLOSED', { shift });
+  res.json(shift);
+});
+
+// ----------------------------------------------------
+// 11. INVOICE VOID WITH MANDATORY ACCOUNTS APPROVAL
+// ----------------------------------------------------
+const cancelInvoice = (req: Request, res: Response) => {
+  const { role, userName, userId } = getUserContext(req);
+  const { id } = req.params;
+  const reason = typeof req.body?.reason === 'string' ? req.body.reason.trim() : '';
+  const bill = clinicStore.bills.find((b) => b.id === id);
+
+  if (!bill) return res.status(404).json({ error: 'Bill not found.' });
+  if (['voided', 'cancelled'].includes(bill.status)) {
+    return res.status(400).json({ error: 'Invoice has already been cancelled or voided.' });
+  }
+  if (!reason) return res.status(400).json({ error: 'A reason for cancellation is required.' });
+  if (role === 'receptionist') {
+    if (bill.cancellationRequest?.status === 'pending') {
+      return res.status(409).json({ error: 'Cancellation request is already pending Accounts approval.' });
+    }
+    bill.cancellationRequest = {
+      status: 'pending',
+      reason,
+      requestedByUserId: userId,
+      requestedByName: userName,
+      requestedAt: new Date().toISOString(),
+    };
+    bill.voidReason = reason;
+    clinicStore.addAuditLog(role, userName, 'CANCEL_REQUESTED', `Invoice: ${bill.invoiceNo}`, `Cancellation requested for invoice ${bill.invoiceNo}. Reason: "${reason}".`, bill.patientMrn, null, { invoiceNo: bill.invoiceNo, reason });
+    clinicStore.broadcastUpdate('CANCEL_REQUESTED', { bill });
+    return res.status(202).json({ success: true, bill, requiresApproval: true });
+  }
+
+  if (!['accounts', 'admin'].includes(role)) {
+    return res.status(403).json({ error: 'Cancellation requires an authenticated Accounts or Admin approver.' });
+  }
+
+  const creatorId = bill.cashierUserId || bill.cashierName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
+  const sameCreator = creatorId === userId || (!bill.cashierUserId && bill.cashierName.trim().toLowerCase() === userName.toLowerCase());
+  if (sameCreator) {
+    return res.status(403).json({ error: 'Segregation of duties violation: the invoice creator cannot approve cancellation.' });
+  }
+
+  const timestamp = new Date().toISOString();
+  const amendmentId = `amendment-${Date.now()}-${bill.id}`;
+  bill.status = 'voided';
+  bill.voidReason = reason;
+  bill.voidApprovedBy = userName;
+  bill.voidTimestamp = timestamp;
+  bill.amendments = [...(bill.amendments || []), {
+    id: amendmentId,
+    type: 'void',
+    reason,
+    amount: bill.total,
+    originalInvoiceId: bill.id,
+    originalInvoiceNo: bill.invoiceNo,
+    createdByUserId: creatorId,
+    createdByName: bill.cashierName,
+    approvedByUserId: userId,
+    approvedByName: userName,
+    timestamp,
+  }];
+
+  if (bill.type === 'pharmacy' || bill.type === 'procedure' || bill.type === 'lab') {
+    const linkedVisit = clinicStore.visits.find((v) => v.id === bill.visitId);
+    if (linkedVisit) {
+      linkedVisit.procedureOrders.forEach((proc) => {
+        if (!proc.nurseGiven && proc.billInvoiceNo === bill.invoiceNo) {
+          proc.status = 'UNBILLED';
+          proc.billed = false;
+          proc.billInvoiceNo = undefined;
+        }
+      });
+      if (bill.type === 'procedure' || bill.type === 'lab') {
+        (linkedVisit.labOrders || []).forEach((lab) => {
+          if (!lab.reported && (lab.billInvoiceNo === bill.invoiceNo || bill.type === 'lab')) {
+            lab.status = 'UNBILLED';
+            lab.billed = false;
+            lab.collected = false;
+            lab.collectedAt = undefined;
+            lab.collectedBy = undefined;
+            lab.sampleId = undefined;
+            lab.sampleType = undefined;
+            lab.sampleRejected = false;
+            lab.rejectionReason = undefined;
+            lab.billInvoiceNo = undefined;
+          }
+        });
+        if (bill.type === 'procedure' && linkedVisit.procedureBillId === bill.invoiceNo) {
+          linkedVisit.procedureBillId = undefined;
+        }
+      }
+      if (bill.type === 'pharmacy') {
+        for (const ded of bill.stockDeductions || []) {
+          const batch = clinicStore.batches.find((b) => b.id === ded.batchId || (b.batchNumber === ded.batchNumber && b.drugId === ded.drugId));
+          if (batch) {
+            batch.quantity += ded.qty;
+            if (batch.quantity > 0 && batch.status === 'depleted') batch.status = 'active';
+          }
+        }
+        linkedVisit.prescriptions.forEach((med) => {
+          if (!med.isOutsideMedicine && (med.billInvoiceNo === bill.invoiceNo || linkedVisit.pharmacyBillId === bill.invoiceNo)) {
+            med.billed = false;
+            med.billInvoiceNo = undefined;
+            if (med.dispensed) {
+              med.dispensed = false;
+              med.qtyDispensed = 0;
+              med.dispensedAt = undefined;
+              med.dispensedBy = undefined;
+              med.dispensedBatchNumber = undefined;
+              med.dispensedBatchExpiry = undefined;
+            }
+          }
+        });
+        if (linkedVisit.pharmacyBillId === bill.invoiceNo) {
+          linkedVisit.pharmacyBillId = undefined;
+        }
+      }
+    }
+  }
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'VOID_BILL',
+    `Invoice: ${bill.invoiceNo}`,
+    `Invoice ${bill.invoiceNo} (₹${bill.total}, ${bill.type}) VOIDED. Creator: ${bill.cashierName}. Approved by authenticated user ${userName} (${userId}, ${role}). Reason: "${reason}". Original invoice and financial values preserved. Amendment: ${amendmentId}.`,
+    bill.patientMrn,
+    { status: 'paid' },
+    { status: 'voided', reason, approvedByUserId: userId, approvedByName: userName, amendmentId, timestamp }
+  );
+
+  clinicStore.broadcastUpdate('BILL_VOIDED', { billId: id, bill });
+  res.json({ success: true, bill });
+};
+
+app.post('/api/bills/:id/void', cancelInvoice);
+// Legacy-compatible cancellation endpoint, using the same standardized workflow.
+app.post('/api/bills/:id/cancel', cancelInvoice);
+
+// ----------------------------------------------------
+// 12. ADMIN CLINIC SETTINGS & DEMO RESET
+// ----------------------------------------------------
+app.put('/api/settings', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const oldSettings = { ...clinicStore.settings };
+  clinicStore.settings = {
+    ...clinicStore.settings,
+    ...req.body,
+    pharmacyGstin: typeof req.body.pharmacyGstin === 'string' ? req.body.pharmacyGstin.trim() : clinicStore.settings.pharmacyGstin,
+    drugLicenseNo: typeof req.body.drugLicenseNo === 'string' ? req.body.drugLicenseNo.trim() : clinicStore.settings.drugLicenseNo,
+  };
+
+  clinicStore.addAuditLog(
+    role,
+    userName,
+    'UPDATE_SETTINGS',
+    'Clinic Settings',
+    `Updated clinic settings (Name: ${clinicStore.settings.clinicName}, Reg: ${clinicStore.settings.regNumber}, GSTIN: ${clinicStore.settings.pharmacyGstin || '-'}, DL: ${clinicStore.settings.drugLicenseNo || '-'}).`,
+    undefined,
+    oldSettings,
+    clinicStore.settings
+  );
+
+  clinicStore.broadcastUpdate('SETTINGS_UPDATED', { settings: clinicStore.settings });
+  res.json(clinicStore.settings);
+});
+
+app.post('/api/staff', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const { name, email, phone, role: staffRole, modules, active, shift } = req.body;
+  if (!String(name || '').trim() || !String(email || '').trim()) return res.status(400).json({ error: 'Name and email are required.' });
+  if (clinicStore.staffAccounts.some((staff) => staff.email.toLowerCase() === String(email).trim().toLowerCase())) return res.status(400).json({ error: 'A staff account with this email already exists.' });
+  const now = new Date().toISOString();
+  const account = { id: `staff-${Date.now()}`, name: String(name).trim(), email: String(email).trim().toLowerCase(), phone: String(phone || '').trim(), role: staffRole || 'receptionist', modules: Array.isArray(modules) ? modules : [staffRole || 'receptionist'], active: active !== false, shift: shift || 'Shift A', createdAt: now, updatedAt: now };
+  clinicStore.staffAccounts.unshift(account);
+  clinicStore.addAuditLog(role, userName, 'CREATE_STAFF_ACCOUNT', `Staff: ${account.name}`, `Created staff account with role ${account.role}.`, undefined, null, account);
+  if (account.role === 'doctor') {
+    const doctorId = account.id.startsWith('staff-doc-') ? account.id.replace('staff-', '') as typeof clinicStore.doctors[number]['id'] : undefined;
+    const doctor = doctorId ? clinicStore.doctors.find((item) => item.id === doctorId) : undefined;
+    if (doctor) doctor.name = account.name;
+  }
+  clinicStore.broadcastUpdate('STAFF_ACCOUNT_CREATED', { staffId: account.id });
+  res.status(201).json({ ...account, state: clinicStore.getFullState() });
+});
+
+app.put('/api/staff/:id', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const account = clinicStore.staffAccounts.find((staff) => staff.id === req.params.id);
+  if (!account) return res.status(404).json({ error: 'Staff account not found.' });
+  const before = { ...account };
+  account.name = String(req.body.name || account.name).trim();
+  account.email = String(req.body.email || account.email).trim().toLowerCase();
+  account.phone = String(req.body.phone ?? account.phone).trim();
+  account.role = req.body.role || account.role;
+  account.modules = Array.isArray(req.body.modules) ? req.body.modules : account.modules;
+  account.active = req.body.active !== false;
+  account.shift = req.body.shift || account.shift;
+  account.updatedAt = new Date().toISOString();
+  clinicStore.addAuditLog(role, userName, 'UPDATE_STAFF_ACCOUNT', `Staff: ${account.name}`, `Updated staff account and role permissions.`, undefined, before, account);
+  if (account.role === 'doctor') {
+    const doctorId = account.id.startsWith('staff-doc-') ? account.id.replace('staff-', '') as typeof clinicStore.doctors[number]['id'] : undefined;
+    const doctor = doctorId ? clinicStore.doctors.find((item) => item.id === doctorId) : undefined;
+    if (doctor) {
+      doctor.name = account.name;
+      clinicStore.rooms.forEach((room) => { if (room.occupiedByDoctorId === doctor.id) room.occupiedByDoctorName = doctor.name; });
+    }
+  }
+  clinicStore.broadcastUpdate('STAFF_ACCOUNT_UPDATED', { staffId: account.id });
+  res.json({ ...account, state: clinicStore.getFullState() });
+});
+
+app.delete('/api/staff/:id', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const account = clinicStore.staffAccounts.find((staff) => staff.id === req.params.id);
+  if (!account) return res.status(404).json({ error: 'Staff account not found.' });
+  if (account.role === 'admin') return res.status(400).json({ error: 'At least one administrator account must remain active.' });
+  account.active = false;
+  account.updatedAt = new Date().toISOString();
+  clinicStore.addAuditLog(role, userName, 'DEACTIVATE_STAFF_ACCOUNT', `Staff: ${account.name}`, 'Deactivated staff account; access remains disabled and the audit record is preserved.');
+  clinicStore.broadcastUpdate('STAFF_ACCOUNT_DEACTIVATED', { staffId: account.id });
+  res.json({ ...account, state: clinicStore.getFullState() });
+});
+
+app.put('/api/doctors/:id/schedule', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  const doctor = clinicStore.doctors.find((item) => item.id === req.params.id);
+  if (!doctor) return res.status(404).json({ error: 'Doctor not found.' });
+  const before = { ...doctor };
+  const nextSchedule = {
+    shift: req.body.shift || doctor.shift,
+    startTime: String(req.body.startTime || doctor.startTime || '08:00'),
+    endTime: String(req.body.endTime || doctor.endTime || '14:00'),
+    workingDays: Array.isArray(req.body.workingDays) ? req.body.workingDays : doctor.workingDays || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'],
+    roomId: req.body.roomId || undefined,
+  };
+  const validDays = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+  const validTime = (value: string) => /^([01]\d|2[0-3]):[0-5]\d$/.test(value);
+  if (!validTime(nextSchedule.startTime) || !validTime(nextSchedule.endTime) || nextSchedule.startTime >= nextSchedule.endTime) {
+    return res.status(400).json({ error: 'Enter valid schedule hours. End time must be later than start time.' });
+  }
+  if (!Array.isArray(nextSchedule.workingDays) || nextSchedule.workingDays.some((day: string) => !validDays.includes(day))) {
+    return res.status(400).json({ error: 'Select valid working days.' });
+  }
+  const room = nextSchedule.roomId ? clinicStore.rooms.find((item) => item.id === nextSchedule.roomId) : undefined;
+  if (nextSchedule.roomId && !room) return res.status(400).json({ error: 'Invalid consultation room.' });
+  if (room) {
+    const toMinutes = (value: string) => {
+      const [hours, minutes] = value.split(':').map(Number);
+      return hours * 60 + minutes;
+    };
+    const overlap = clinicStore.doctors.find((other) => {
+      if (other.id === doctor.id || other.roomId !== room.id) return false;
+      const otherDays = other.workingDays || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+      const sharesDay = nextSchedule.workingDays.some((day: string) => otherDays.includes(day));
+      if (!sharesDay) return false;
+      return toMinutes(nextSchedule.startTime) < toMinutes(other.endTime || '14:00') && toMinutes(other.startTime || '08:00') < toMinutes(nextSchedule.endTime);
+    });
+    if (overlap) return res.status(400).json({ error: `${room.name} conflicts with ${overlap.name}'s schedule (${overlap.startTime}-${overlap.endTime}) on a shared working day. Use a different room or time.` });
+  }
+  Object.assign(doctor, nextSchedule);
+  clinicStore.addAuditLog(role, userName, 'UPDATE_DOCTOR_SCHEDULE', `Doctor: ${doctor.name}`, `Updated schedule, shift, hours, working days, and room assignment.`, undefined, before, doctor);
+  clinicStore.broadcastUpdate('DOCTOR_SCHEDULE_UPDATED', { doctorId: doctor.id });
+  res.json({ ...doctor, state: clinicStore.getFullState() });
+});
+
+app.post('/api/admin/reset', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  clinicStore.resetDemoData(userName, role);
+  res.json({ success: true, message: 'Demo data reset successfully. Audit log preserved.' });
+});
+
+const VALID_LAB_CATEGORIES: LabTestCatalogueItem['category'][] = ['Haematology', 'Biochemistry', 'Microbiology', 'Serology', 'Radiology'];
+
+function sanitizeLabParameters(rawParams: unknown): LabParameterDefinition[] {
+  if (!Array.isArray(rawParams)) return [];
+  const toNum = (v: unknown): number | undefined => {
+    if (v === '' || v === null || v === undefined) return undefined;
+    const n = Number(v);
+    return Number.isFinite(n) ? n : undefined;
+  };
+  return rawParams
+    .map((p: Record<string, unknown>, idx: number) => {
+      const name = String(p?.name || '').trim();
+      if (!name) return null;
+      const inputType: LabParameterDefinition['inputType'] =
+        p?.inputType === 'select' || p?.inputType === 'text' ? p.inputType : 'number';
+      const options = Array.isArray(p?.options)
+        ? p.options.map((o) => String(o).trim()).filter(Boolean)
+        : typeof p?.options === 'string'
+          ? p.options.split(',').map((o) => o.trim()).filter(Boolean)
+          : undefined;
+      return {
+        id: String(p?.id || `param-${Date.now()}-${idx}`).trim(),
+        name,
+        unit: typeof p?.unit === 'string' && p.unit.trim() ? p.unit.trim() : undefined,
+        inputType,
+        options: inputType === 'select' ? (options && options.length ? options : ['Negative', 'Positive']) : undefined,
+        normalMin: toNum(p?.normalMin),
+        normalMax: toNum(p?.normalMax),
+        maleMin: toNum(p?.maleMin),
+        maleMax: toNum(p?.maleMax),
+        femaleMin: toNum(p?.femaleMin),
+        femaleMax: toNum(p?.femaleMax),
+        childMin: toNum(p?.childMin),
+        childMax: toNum(p?.childMax),
+        criticalLow: toNum(p?.criticalLow),
+        criticalHigh: toNum(p?.criticalHigh),
+        referenceText: typeof p?.referenceText === 'string' && p.referenceText.trim() ? p.referenceText.trim() : undefined,
+      };
+    })
+    .filter(Boolean) as LabParameterDefinition[];
+}
+
+app.post('/api/lab-tests', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (role !== 'admin') return res.status(403).json({ error: 'Only administrators can add laboratory tests.' });
+  const name = String(req.body?.name || '').trim();
+  const category = req.body?.category as LabTestCatalogueItem['category'];
+  const price = Number(req.body?.price);
+  if (!name) return res.status(400).json({ error: 'Laboratory test name is required.' });
+  if (!VALID_LAB_CATEGORIES.includes(category)) return res.status(400).json({ error: 'Select a valid laboratory category.' });
+  if (!Number.isFinite(price) || price < 0) return res.status(400).json({ error: 'Enter a valid non-negative price.' });
+
+  const item: LabTestCatalogueItem = {
+    id: `lab-${Date.now().toString(36)}`,
+    name,
+    category,
+    price: roundCurrency(price),
+    sample: typeof req.body?.sample === 'string' && req.body.sample.trim() ? req.body.sample.trim() : undefined,
+    turnaround: typeof req.body?.turnaround === 'string' && req.body.turnaround.trim() ? req.body.turnaround.trim() : 'Same day',
+    parameters: sanitizeLabParameters(req.body?.parameters),
+  };
+  clinicStore.labTests.push(item);
+  clinicStore.addAuditLog(role, userName, 'CREATE_LAB_TEST', `Lab Test: ${item.name}`, `Created laboratory test "${item.name}" (${item.category}) at ₹${item.price} with ${item.parameters?.length || 0} structured parameters.`, undefined, null, item);
+  clinicStore.broadcastUpdate('LAB_CATALOG_UPDATED', { labTests: clinicStore.labTests });
+  res.status(201).json({ item, state: clinicStore.getFullState() });
+});
+
+app.put('/api/lab-tests/:id', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (role !== 'admin') return res.status(403).json({ error: 'Only administrators can edit laboratory tests.' });
+  const item = clinicStore.labTests.find((t) => t.id === req.params.id);
+  if (!item) return res.status(404).json({ error: 'Laboratory test not found.' });
+  const before = structuredClone(item);
+  const name = String(req.body?.name ?? item.name).trim();
+  const category = (req.body?.category ?? item.category) as LabTestCatalogueItem['category'];
+  const price = req.body?.price !== undefined ? Number(req.body.price) : item.price;
+  if (!name) return res.status(400).json({ error: 'Laboratory test name is required.' });
+  if (!VALID_LAB_CATEGORIES.includes(category)) return res.status(400).json({ error: 'Select a valid laboratory category.' });
+  if (!Number.isFinite(price) || price < 0) return res.status(400).json({ error: 'Enter a valid non-negative price.' });
+
+  item.name = name;
+  item.category = category;
+  item.price = roundCurrency(price);
+  item.sample = typeof req.body?.sample === 'string' ? (req.body.sample.trim() || undefined) : item.sample;
+  item.turnaround = typeof req.body?.turnaround === 'string' ? (req.body.turnaround.trim() || undefined) : item.turnaround;
+  if (req.body?.parameters !== undefined) {
+    item.parameters = sanitizeLabParameters(req.body.parameters);
+  }
+  clinicStore.addAuditLog(role, userName, 'UPDATE_LAB_TEST', `Lab Test: ${item.name}`, `Updated laboratory test "${item.name}" (${item.category}) at ₹${item.price} (${item.parameters?.length || 0} parameters).`, undefined, before, item);
+  clinicStore.broadcastUpdate('LAB_CATALOG_UPDATED', { labTests: clinicStore.labTests });
+  res.json({ item, state: clinicStore.getFullState() });
+});
+
+app.delete('/api/lab-tests/:id', (req: Request, res: Response) => {
+  const { role, userName } = getUserContext(req);
+  if (role !== 'admin') return res.status(403).json({ error: 'Only administrators can remove laboratory tests.' });
+  const idx = clinicStore.labTests.findIndex((t) => t.id === req.params.id);
+  if (idx === -1) return res.status(404).json({ error: 'Laboratory test not found.' });
+  const [removed] = clinicStore.labTests.splice(idx, 1);
+  clinicStore.addAuditLog(role, userName, 'DELETE_LAB_TEST', `Lab Test: ${removed.name}`, `Removed laboratory test "${removed.name}" from active catalog.`, undefined, removed, null);
+  clinicStore.broadcastUpdate('LAB_CATALOG_UPDATED', { labTests: clinicStore.labTests });
+  res.json({ success: true, state: clinicStore.getFullState() });
+});
+
+// ----------------------------------------------------
+// 13. VITE MIDDLEWARE / STATIC ASSETS
+// ----------------------------------------------------
+async function startServer() {
+  const httpServer = http.createServer(app);
+
+  if (process.env.NODE_ENV !== 'production') {
+    const vite = await createViteServer({
+      server: {
+        middlewareMode: { server: httpServer },
+        hmr: false,
+        ws: { server: httpServer },
+        allowedHosts: true,
+      },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    app.use(express.static(path.resolve(__dirname, 'dist')));
+    app.get('*', (req: Request, res: Response) => {
+      if (req.path.startsWith('/api/')) {
+        return res.status(404).json({ error: 'API route not found.' });
+      }
+      res.sendFile(path.resolve(__dirname, 'dist', 'index.html'));
+    });
+  }
+
+  httpServer.listen(PORT, '0.0.0.0', () => {
+    console.log(`[PJ Medical Clinic] Outpatient Management Server running on port ${PORT}`);
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start clinic server:', err);
+});

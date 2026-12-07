@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+@theme {
+  --color-teal-50: #eef5fc;
+  --color-teal-100: #dceaf8;
+  --color-teal-200: #b8d4f0;
+  --color-teal-300: #87b5e4;
+  --color-teal-400: #4d8fd1;
+  --color-teal-500: #1a66b3;
+  --color-teal-600: #004588;
+  --color-teal-700: #003870;
+  --color-teal-800: #002c58;
+  --color-teal-900: #002042;
+  --color-teal-950: #00152c;
+  --color-blue-50: #e3f2fd;
+  --color-blue-100: #bbdefb;
+  --color-blue-500: #00529b;
+  --color-blue-600: #00529b;
+  --color-blue-700: #003f78;
+  --color-slate-50: #f5f8fb;
+  --color-slate-100: #edf2f7;
+  --color-slate-200: #dbe4ee;
+  --color-slate-300: #c3cfdb;
+  --color-slate-400: #94a3b8;
+  --color-slate-500: #718096;
+  --color-slate-600: #53657a;
+  --color-slate-700: #33465e;
+  --color-slate-800: #1b2c43;
+  --color-slate-900: #0a192f;
+  --color-amber-500: #ffb300;
+  --color-orange-500: #ff7043;
+  --color-orange-600: #e85d35;
+  --color-orange-700: #c74a2b;
+  --color-rose-400: #ffab91;
+  --color-rose-500: #ff7043;
+  --color-indigo-500: #5c6bc0;
+  --text-xs: 0.9375rem;
+  --text-xs--line-height: 1.35rem;
+  --text-sm: 1.09375rem;
+  --text-sm--line-height: 1.55rem;
+  --text-base: 1.25rem;
+  --text-base--line-height: 1.875rem;
+  --text-lg: 1.40625rem;
+  --text-lg--line-height: 2rem;
+  --text-xl: 1.5625rem;
+  --text-xl--line-height: 2.125rem;
+  --text-2xl: 1.875rem;
+  --text-2xl--line-height: 2.375rem;
+  --text-3xl: 2.34375rem;
+  --text-3xl--line-height: 2.75rem;
+  --text-4xl: 2.8125rem;
+  --text-4xl--line-height: 3.125rem;
+  --text-5xl: 3.75rem;
+  --text-5xl--line-height: 1.05;
+  --text-6xl: 4.6875rem;
+  --text-6xl--line-height: 1.05;
+  --text-7xl: 5.625rem;
+  --text-7xl--line-height: 1.05;
+}
+
+@layer base {
+  html {
+    font-size: 16px;
+  }
+
+  body {
+    font-size: 1.25rem;
+    line-height: 1.5;
+    font-family: 'Plus Jakarta Sans', system-ui, -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Oxygen, Ubuntu, Cantarell, sans-serif;
+  }
+
+  h1 {
+    font-size: 2.34375rem;
+    line-height: 1.2;
+  }
+
+  h2 {
+    font-size: 1.875rem;
+    line-height: 1.25;
+  }
+
+  h3 {
+    font-size: 1.5625rem;
+    line-height: 1.3;
+  }
+
+  h4 {
+    font-size: 1.40625rem;
+    line-height: 1.35;
+  }
+  
+  .font-mono, [data-mono] {
+    font-family: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Preserve fixed physical paper proportions on 80mm thermal receipts, A5 prescriptions & A4 lab reports */
+#thermal-receipt-print-area,
+#a5-prescription-print-area,
+#a4-lab-report-print-area,
+#lab-print-preview {
+  --text-xs: 0.75rem;
+  --text-xs--line-height: 1rem;
+  --text-sm: 0.875rem;
+  --text-sm--line-height: 1.25rem;
+  --text-base: 1rem;
+  --text-base--line-height: 1.5rem;
+  --text-lg: 1.125rem;
+  --text-lg--line-height: 1.75rem;
+  --text-xl: 1.25rem;
+  --text-xl--line-height: 1.75rem;
+}
+
+/* Print Styles for Thermal Receipt (80mm), A5 Prescription (148 x 210 mm), and A4 Lab Report */
+@media print {
+  body * {
+    visibility: hidden;
+  }
+
+  #thermal-receipt-print-area, #thermal-receipt-print-area * {
+    visibility: visible;
+  }
+  #thermal-receipt-print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 78mm;
+    margin: 0;
+    padding: 2mm;
+    background: white !important;
+    color: black !important;
+    font-size: 11px;
+    line-height: 1.25;
+  }
+
+  #a5-prescription-print-area, #a5-prescription-print-area * {
+    visibility: visible;
+  }
+  #a5-prescription-print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 148mm;
+    min-height: 210mm;
+    margin: 0;
+    padding: 8mm;
+    background: white !important;
+    color: black !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  #a4-lab-report-print-area, #a4-lab-report-print-area * {
+    visibility: visible;
+  }
+  #a4-lab-report-print-area {
+    position: absolute;
+    left: 0;
+    top: 0;
+    width: 100%;
+    min-height: 275mm;
+    margin: 0;
+    padding: 10mm;
+    background: white !important;
+    color: black !important;
+    border: none !important;
+    box-shadow: none !important;
+  }
+
+  @page {
+    margin: 5mm;
+  }
+}
